@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Add **Fly** to route planning. Each leg between stops is one flight along the shortest path over the globe, planned on your computer with no online request. With **Realistic motion** on, every flight waits at the gate for at least your **Gate wait** (45 minutes by default) plus a random extra of up to 40%, taxis, holds short for a random 30 seconds to 2 minutes, takes off, climbs, cruises near your **Cruise speed** (520 mph by default), descends, lands and taxis in, and the playback bar shows the current phase. Stops must be at least 20 km apart. Not yet tested on a real phone.
+- Add **Keep travel believable** in Settings, on by default. It keeps walks at or below 4.5 mph, drives at 18 mph or more and flights between 450 and 560 mph, makes flights wait at least 30 minutes at the gate, and refuses to jump a held phone more than 1 km at once. Turn it off to set any speed or place, with a warning instead. **New route from here** now shows whenever your phone holds a place, so you can travel to the next spot instead of jumping.
+- Add **Follow phone location** under the map's crosshair. It keeps the map on the location your phone is getting from Wraith as it moves, until you turn it off.
+
 ## 0.3.2
 
 - Fix routes, wander mode and natural drift on an iPhone over Wi-Fi. Each once-a-second step searched the network for the phone again, which takes two seconds over Wi-Fi: routes paused themselves straight away, and a held place could drop its connection when one search missed the phone. Steps now go straight to the live connection. Over USB this also stops a fresh device handshake every second while a place is held.

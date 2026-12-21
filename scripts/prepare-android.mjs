@@ -78,8 +78,9 @@ async function prepareAdb(platform, arch) {
     await mkdir(extracted);
     let extract;
     if (process.platform === 'win32') {
-      const quote = value => `'${value.replaceAll("'", "''")}'`;
-      extract = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath ${quote(archivePath)} -DestinationPath ${quote(extracted)} -ErrorAction Stop`], {timeoutMs: 60_000});
+      // Windows' own bsdtar reads ZIPs. Expand-Archive broke here: started from PowerShell 7, Windows
+      // PowerShell can load the newer Archive module, which it can't run.
+      extract = await run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', archivePath, '-C', extracted], {timeoutMs: 60_000});
     } else {
       extract = await run('/usr/bin/unzip', ['-q', archivePath, '-d', extracted], {timeoutMs: 60_000});
     }

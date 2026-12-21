@@ -6,25 +6,25 @@ with iPhone and Android, over a USB cable or Wi-Fi, on Windows, macOS and Linux.
 
 ![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 32 mph in a 30 zone](docs/images/wraith-route-dark.png)
 
-**[Download Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
+**[Download Wraith 0.4.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
 
 Wraith is free software under the GNU GPL v3 or later.
 
 ## Install
 
-**Windows 10 or 11 (64-bit):** download `Wraith-0.3.2-win-x64.exe` from the
+**Windows 10 or 11 (64-bit):** download `Wraith-0.4.0-win-x64.exe` from the
 [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest) and run it. The
 installer isn't code-signed yet, so Windows SmartScreen may warn you; choose
 **More info → Run anyway** if you trust the download. Each release lists a SHA-256
 checksum you can compare against.
 
-**macOS:** download `Wraith-0.3.2-mac-arm64.dmg` for a Mac with an Apple chip, or
-`Wraith-0.3.2-mac-x64.dmg` for an Intel Mac. It isn't signed or notarized; if macOS
+**macOS:** download `Wraith-0.4.0-mac-arm64.dmg` for a Mac with an Apple chip, or
+`Wraith-0.4.0-mac-x64.dmg` for an Intel Mac. It isn't signed or notarized; if macOS
 blocks it, use **System Settings → Privacy & Security → Open Anyway**.
 
-**Linux (64-bit):** install `Wraith-0.3.2-linux-amd64.deb` on Ubuntu or Debian, or run
-`Wraith-0.3.2-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
+**Linux (64-bit):** install `Wraith-0.4.0-linux-amd64.deb` on Ubuntu or Debian, or run
+`Wraith-0.4.0-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
 for details.
 
 Mac and Linux builds are new in 0.3.0 and untested on real phones. Please
@@ -51,7 +51,7 @@ drifts the same way after you arrive.
 
 ### Follow a route
 
-Choose **Route** and a travel mode: **Drive**, **Bike** or **Walk**. Click the map to add
+Choose **Route** and a travel mode: **Drive**, **Bike**, **Walk** or **Fly**. Click the map to add
 stops in order (up to 12), or add search results and typed coordinates with **Add
 selected pin**. Drag stops in the list or on the map to change them, then press
 **Plan route** to see the path, distance and estimated time. **Start route** moves the
@@ -66,6 +66,44 @@ With **Realistic motion** on, Wraith moves like a person would:
 - Cyclists and walkers move a little below the speed you set.
 - The reported position drifts a few metres, like real GPS, and arrival lands
   exactly on the destination.
+
+With **Fly**, each stop is an airport and each leg is one flight along the shortest
+path over the globe, not a road. Flights are planned on your computer, so nothing is
+sent online. With **Realistic motion** on, every flight:
+
+- Waits at the gate for at least your **Gate wait** (45 minutes by default) plus a
+  random extra of up to 40%, taxis at about
+  18 mph and holds short of the runway for 30 seconds to 2 minutes.
+- Takes off, climbs, cruises near your **Cruise speed** (520 mph by default),
+  descends, lands and taxis in.
+
+Stops must be at least 20 km apart. Put each stop on the airport itself (search for
+it, then **Add selected pin**), since apps that guess you are flying may look for
+time spent at an airport. On an iPhone, Wraith can send only latitude and longitude:
+apps work out your speed from how far you move, and the phone's altitude, motion
+sensors and its own flag for simulated locations stay as they are. Wraith can't
+promise how any app labels the trip.
+
+### Travel guardrails
+
+Apps that guess how you travel, such as a map that shows friends driving or flying,
+mostly judge it from how far your phone moves between the times you open them. A
+phone that jumps across the country, or a walk at running pace, gives the game away.
+**Keep travel believable** in Settings is on by default and:
+
+- Keeps walks at or below 4.5 mph (most people walk 2.7 to 3.4 mph), drives at 18 mph
+  or more, and flights cruising between 450 and 560 mph.
+- Makes each flight wait at least 30 minutes at the gate and use **Realistic motion**.
+- Refuses to move a phone that holds a location more than 1 km at once, with **Set
+  location**, **Start route** or **Start wandering**. Choose **New route from here** to
+  travel there instead.
+
+Turn it off to set any speed or jump anywhere; Wraith then shows a warning instead.
+These limits come from public reports, not from any app's published rules, so no
+setting can promise how an app labels you. Wraith also can't know your real location,
+so the first location after **Restore real location** is never checked. For the best
+chance, let a drive run for a minute or more before you open such an app, and open it
+once at the departure airport and again after landing.
 
 Turn realism off to move at exactly the chosen speed. Both settings can change
 while a route runs. The playback bar shows your speed, the limit, the lights ahead
@@ -164,9 +202,9 @@ It contacts these services only:
 | OpenStreetMap tiles | While the map is visible | Map tile requests |
 | Photon (komoot) | When you submit a search | Your search text |
 | Geoapify, only if you add a key | When you submit a search, or set or save a dropped pin | Your search text or the pin's coordinates, with your key |
-| Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route**, and for each walk in wander mode | Stop coordinates, then the planned path for road data |
+| Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route** for a drive, bike ride or walk, and for each walk in wander mode | Stop coordinates, then the planned path for road data |
 
-Playing a route, saved routes and GPX files make no online requests. The public
+Planning a flight, playing a route, saved routes and GPX files make no online requests. The public
 Photon, Valhalla and OSRM services are free for reasonable use, with no uptime
 guarantee; you can point search at another Photon server in Settings. Geoapify is
 used only with your own key and never with results cached. See

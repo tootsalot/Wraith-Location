@@ -22,6 +22,8 @@ artifacts/
 .env
 .env.*
 !.env.example
+.claude
+CLAUDE.md
 
 # Private planning notes; keep local.
 docs/roadmap.md

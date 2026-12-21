@@ -273,6 +273,7 @@ test('failed recovery backs off instead of sending another set on every poll', a
 });
 test('a failed live location change recovers the new target rather than the old one', async () => {
   const { c, adapter, advance } = await fixture(); await c.applyLocation(point);
+  await c.updatePreferences({ travelGuardrails: false }); // This test is about intents, not travel guardrails.
   adapter.set = async () => { throw new Error('Temporary USB loss'); };
   await assert.rejects(c.applyLocation({ ...point, latitude: 43 }), /Temporary USB loss/);
   let target; adapter.set = async (_device, value) => { target = value; };
@@ -281,6 +282,7 @@ test('a failed live location change recovers the new target rather than the old 
 });
 test('late confirmations and loss events from old location intents cannot change the current one', async () => {
   const { c } = await fixture(); await c.applyLocation(point);
+  await c.updatePreferences({ travelGuardrails: false }); // This test is about intents, not travel guardrails.
   const oldId = c.state.session.id;
   await c.applyLocation({ ...point, latitude: 1 });
   const currentId = c.state.session.id;

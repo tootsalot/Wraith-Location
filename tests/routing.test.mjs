@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Router, measurePath, pointAlong, distanceBetween, ROUTE_SPEED_MPS, encodePolyline, decodePolyline } from '../backend/routing.mjs';
+import { Router, normalizeRoute, measurePath, pointAlong, distanceBetween, ROUTE_SPEED_MPS, encodePolyline, decodePolyline } from '../backend/routing.mjs';
 import { Controller } from '../backend/controller.mjs';
 import { defaults } from '../backend/store.mjs';
 
@@ -200,7 +200,7 @@ test('arrival unlocks planning, another route and fixed locations without restor
   assert.equal(f.c.state.route.status, 'running');
   assert.equal(f.c.state.session.status, 'active');
   for (let second = 1; second <= 12; second++) { f.advance(1000); await f.c.tickRoute(); }
-  await f.c.applyLocation({deviceId: f.phone.id, latitude: 1, longitude: 1, label: 'Fixed after arrival'});
+  await f.c.applyLocation({deviceId: f.phone.id, latitude: 0.002, longitude: 0.002, label: 'Fixed after arrival'});
   assert.equal(f.c.state.route, null);
   assert.equal(f.c.state.session.label, 'Fixed after arrival');
   assert.equal(f.calls.filter(c => c[0] === 'clear').length, 0, 'The phone never jumped back to real GPS.');
@@ -218,11 +218,11 @@ test('a running or paused route still locks route changes', async t => {
 
 test('realistic options flow into playback and can change while the route runs', async t => {
   const f = await fixture(t);
-  await f.c.startRoute({deviceId: f.phone.id, routeId: plan.id, realistic: true, topSpeedMph: 12});
-  assert.equal(f.c.state.route.realistic, true); assert.equal(f.c.state.route.topSpeedMph, 12);
+  await f.c.startRoute({deviceId: f.phone.id, routeId: plan.id, realistic: true, topSpeedMph: 25});
+  assert.equal(f.c.state.route.realistic, true); assert.equal(f.c.state.route.topSpeedMph, 25);
   assert.match(f.c.state.route.message, /realistic/);
   for (let second = 1; second <= 8; second++) { f.advance(1000); await f.c.tickRoute(); }
-  assert.ok(f.c.state.route.speedMph <= 12 + 1e-9);
+  assert.ok(f.c.state.route.speedMph <= 25 + 1e-9);
   assert.ok(f.c.state.route.traveledMeters > 0);
   await f.c.updateRouteOptions({realistic: false, topSpeedMph: 45});
   const before = f.c.state.route.traveledMeters;
@@ -244,6 +244,71 @@ test('settings load before discovery and route preferences are validated', async
   await c.updatePreferences({routeMode: 'walk', realisticMotion: false, routeSpeeds: {walk: 99}, dismissWifiPrompt: 'ios:A'});
   assert.equal(c.state.preferences.routeSpeeds.walk, 8);
   assert.deepEqual(c.state.preferences.dismissedWifiPrompts, ['ios:A']);
-  for (const bad of [{routeMode: 'fly'}, {realisticMotion: 1}, {routeSpeeds: {drive: 'x'}}, {routeSpeeds: {boat: 5}}]) await assert.rejects(c.updatePreferences(bad));
+  for (const bad of [{routeMode: 'boat'}, {realisticMotion: 1}, {routeSpeeds: {drive: 'x'}}, {routeSpeeds: {boat: 5}}]) await assert.rejects(c.updatePreferences(bad));
   await c.dispose({restore: false});
+});
+
+// Public city centres. Chicago to Milwaukee is about 130 km.
+const chicago = {latitude: 41.8789, longitude: -87.6359, label: 'Chicago'};
+const milwaukee = {latitude: 43.0389, longitude: -87.9065, label: 'Milwaukee'};
+const detroit = {latitude: 42.3314, longitude: -83.0458, label: 'Detroit'};
+
+test('flights are planned offline as great-circle legs that keep each stop', async () => {
+  const router = new Router({fetcher: async () => { throw new Error('No request expected.'); }});
+  const result = await router.plan([chicago, milwaukee, detroit], {mode: 'fly'});
+  assert.equal(result.provider, 'flight'); assert.equal(result.mode, 'fly');
+  assert.equal(result.profile.legs.length, 3);
+  for (const [i, stop] of [chicago, milwaukee, detroit].entries()) assert.deepEqual(result.coordinates[result.profile.legs[i]], [stop.longitude, stop.latitude]);
+  const direct = distanceBetween([chicago.longitude, chicago.latitude], [milwaukee.longitude, milwaukee.latitude]) + distanceBetween([milwaukee.longitude, milwaukee.latitude], [detroit.longitude, detroit.latitude]);
+  close(result.distanceMeters, direct, 1);
+  for (let i = 1; i < result.coordinates.length; i++) assert.ok(distanceBetween(result.coordinates[i - 1], result.coordinates[i]) <= 5001);
+  assert.ok(result.durationSeconds > 2 * 30 * 60, 'The estimate includes a gate wait for each flight.');
+  // Planning twice in a row is fine: flights never reach the rate-limited services.
+  await router.plan([chicago, milwaukee], {mode: 'fly'});
+});
+
+test('flight stops too close together and tampered flight data are refused', async () => {
+  const router = new Router();
+  await assert.rejects(router.plan([chicago, {latitude: 41.8917, longitude: -87.6086, label: 'Navy Pier'}], {mode: 'fly'}), /at least 20 km apart/);
+  const route = await router.plan([chicago, milwaukee, detroit], {mode: 'fly'});
+  assert.deepEqual(normalizeRoute(structuredClone(route)).profile.legs, route.profile.legs);
+  for (const legs of [[0, route.coordinates.length - 1], [0, 0, route.coordinates.length - 1], [1, 20, route.coordinates.length - 1], 'x']) {
+    assert.throws(() => normalizeRoute({...structuredClone(route), profile: {spans: [], legs}}), /Invalid flight data/);
+  }
+  assert.throws(() => normalizeRoute({...structuredClone(route), mode: 'drive'}), /Invalid flight data/);
+});
+
+test('a flight route starts at the gate and reports its flight phase', async t => {
+  const flight = await new Router().plan([chicago, milwaukee], {mode: 'fly'});
+  const f = await fixture(t);
+  f.c.usePlannedRoute(flight);
+  await f.c.startRoute({deviceId: f.phone.id, routeId: flight.id, realistic: true, topSpeedMph: 520, mode: 'fly'});
+  assert.equal(f.c.state.route.mode, 'fly');
+  assert.match(f.c.state.route.message, /gate wait/);
+  for (let second = 1; second <= 5; second++) { f.advance(1000); await f.c.tickRoute(); }
+  assert.equal(f.c.state.route.flightPhase, 'boarding');
+  assert.equal(f.c.state.route.speedMph, 0);
+  assert.ok(f.c.state.route.traveledMeters < 1);
+});
+
+test('travel guardrails keep speeds believable and refuse instant jumps until turned off', async t => {
+  const f = await fixture(t);
+  await f.c.startRoute({deviceId: f.phone.id, routeId: plan.id, realistic: true, topSpeedMph: 8});
+  assert.equal(f.c.state.route.topSpeedMph, 18, 'Drives stay fast enough to look like driving.');
+  for (let second = 1; second <= 120 && f.c.state.route.status !== 'completed'; second++) { f.advance(1000); await f.c.tickRoute(); }
+  assert.equal(f.c.state.route.status, 'completed');
+  const far = {deviceId: f.phone.id, latitude: 1, longitude: 1, label: 'Far away'};
+  await assert.rejects(f.c.applyLocation(far), /jump your phone .* miles at once.*New route from here.*Travel guardrails/);
+  await assert.rejects(f.c.startWander({deviceId: f.phone.id, latitude: 1, longitude: 1, radiusMeters: 300}), /Travel guardrails/);
+  assert.equal(f.c.state.session.latitude, 0.001, 'A refused jump leaves the phone where it was.');
+  const flight = await new Router().plan([chicago, milwaukee], {mode: 'fly'});
+  f.c.usePlannedRoute(flight);
+  await assert.rejects(f.c.startRoute({deviceId: f.phone.id, routeId: flight.id, realistic: true, topSpeedMph: 520, mode: 'fly'}), /Travel guardrails/);
+  await f.c.updatePreferences({travelGuardrails: false});
+  await f.c.applyLocation({deviceId: f.phone.id, ...chicago});
+  await f.c.updatePreferences({travelGuardrails: true});
+  await assert.rejects(f.c.startRoute({deviceId: f.phone.id, routeId: flight.id, realistic: false, topSpeedMph: 520, mode: 'fly'}), /Realistic motion for flights/);
+  await f.c.startRoute({deviceId: f.phone.id, routeId: flight.id, realistic: true, topSpeedMph: 640, gateMinutes: 15, mode: 'fly'});
+  assert.equal(f.c.state.route.topSpeedMph, 560); assert.equal(f.c.state.route.gateMinutes, 30);
+  await assert.rejects(f.c.updatePreferences({travelGuardrails: 'off'}), /Invalid travel guardrails/);
 });

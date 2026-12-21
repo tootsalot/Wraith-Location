@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Motion, MODES, findTurns, estimateSeconds, DRIVE_OVER_LIMIT_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph } from '../backend/motion.mjs';
+import { Motion, MODES, findTurns, estimateSeconds, DRIVE_OVER_LIMIT_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph, FlightMotion, FLIGHT_GATE_MINUTES, FLIGHT_HOLD_SECONDS, createMotion } from '../backend/motion.mjs';
+import { flightPath } from '../backend/routing.mjs';
 import { measurePath, distanceBetween, pointAlong, MPS_PER_MPH, simplifyPath } from '../backend/geo.mjs';
 
 const straight = measurePath([[0, 0], [0.018, 0]]); // About 2 km.
@@ -103,4 +104,69 @@ test('remaining time falls as the route progresses and realistic estimates inclu
 test('path simplification keeps corners and drops redundant points', () => {
   const dense = Array.from({ length: 101 }, (_, i) => [i * 0.00001, 0]).concat([[0.001, 0.001]]);
   assert.deepEqual(simplifyPath(dense, 1), [[0, 0], [0.001, 0], [0.001, 0.001]]);
+});
+
+
+// Chicago to New York, about 1,150 km, and a short Chicago to Milwaukee hop.
+const longFlight = flightPath([{latitude: 41.8789, longitude: -87.6359}, {latitude: 40.7128, longitude: -74.006}]);
+const longPath = measurePath(longFlight.coordinates);
+const flySample = (motion, limit = 30000) => { const samples = []; while (!motion.done && samples.length < limit) samples.push(motion.step(1)); return samples; };
+
+test('a flight waits at the gate, taxis, holds, takes off, cruises, lands and taxis in, in order', () => {
+  const motion = new FlightMotion(longPath, longFlight.profile, { realistic: true, topSpeedMph: 520, seed: 4 });
+  const samples = flySample(motion);
+  const phases = samples.map(s => s.phase).filter((phase, i, all) => phase !== all[i - 1]);
+  assert.deepEqual(phases, ['boarding', 'taxiing', 'holding', 'takeoff', 'climbing', 'cruising', 'descending', 'landing', 'taxiing', 'arrived']);
+  const boarding = samples.filter(s => s.phase === 'boarding').length;
+  const gate = FLIGHT_GATE_MINUTES.defaultMinutes * 60;
+  assert.ok(boarding >= gate - 1 && boarding <= gate * 1.4 + 1, `boarding ${boarding}`);
+  const holding = samples.filter(s => s.phase === 'holding').length;
+  assert.ok(holding >= FLIGHT_HOLD_SECONDS[0] - 1 && holding <= FLIGHT_HOLD_SECONDS[1] + 1);
+  // Within a second of leaving the runway the aircraft may still be braking through 18 mph.
+  assert.ok(samples.filter(s => s.phase === 'taxiing').every(s => mph(s.speedMps) <= 19), 'Taxi stays near 18 mph.');
+  const cruise = samples.filter(s => s.phase === 'cruising').map(s => mph(s.speedMps));
+  assert.ok(Math.min(...cruise) >= 520 * 0.95 - 1e-9 && Math.max(...cruise) <= 520 * 1.03 + 1e-9);
+  // Speed never jumps: no change is faster than 2.5 m/s in a second, apart from the last
+  // creep at walking pace into the gate or the runway hold.
+  for (let i = 1; i < samples.length; i++) assert.ok(Math.abs(samples[i].speedMps - samples[i - 1].speedMps) <= (samples[i].waiting ? 3 : 2.5) + 1e-9);
+  const minutes = samples.length / 60;
+  assert.ok(minutes > 125 && minutes < 175, `total ${minutes} min with a 45 to 63 min gate wait`);
+  assert.deepEqual(samples.at(-1).point, pointAlong(longPath, longPath.distanceMeters));
+});
+
+test('flight remaining time is close to the real trip and counts down', () => {
+  const motion = new FlightMotion(longPath, longFlight.profile, { realistic: true, topSpeedMph: 520, seed: 9 });
+  const estimate = motion.remainingSeconds();
+  const halfway = []; let seconds = 0;
+  while (!motion.done) { motion.step(1); seconds++; if (seconds === 3000) halfway.push(motion.remainingSeconds()); }
+  assert.ok(Math.abs(estimate - seconds) < 4 * 60, `estimate ${estimate} actual ${seconds}`);
+  assert.ok(Math.abs(halfway[0] - (seconds - 3000)) < 4 * 60);
+  // The planning estimate uses its own random gate wait, which can differ by up to 40% of 45 min.
+  assert.ok(Math.abs(estimateSeconds(longPath, longFlight.profile, { mode: 'fly', realistic: true, topSpeedMph: 520 }) - seconds) < 4 * 60 + 0.4 * 45 * 60);
+});
+
+test('every leg of a multi-stop flight gets its own gate wait and landing', () => {
+  const trip = flightPath([{latitude: 41.8789, longitude: -87.6359}, {latitude: 43.0389, longitude: -87.9065}, {latitude: 42.3314, longitude: -83.0458}]);
+  const motion = createMotion(measurePath(trip.coordinates), trip.profile, { mode: 'fly', realistic: true, topSpeedMph: 520, seed: 2 });
+  assert.ok(motion instanceof FlightMotion);
+  const phases = flySample(motion).map(s => s.phase).filter((phase, i, all) => phase !== all[i - 1]);
+  assert.equal(phases.filter(p => p === 'boarding').length, 2);
+  assert.equal(phases.filter(p => p === 'landing').length, 2);
+});
+
+test('constant flight playback moves at exactly the chosen speed with no gate wait', () => {
+  const motion = new FlightMotion(longPath, longFlight.profile, { realistic: false, topSpeedMph: 500 });
+  const step = motion.step(1);
+  assert.ok(Math.abs(step.distance - 500 * MPS_PER_MPH) < 1e-9);
+  assert.equal(step.waiting, false);
+  assert.ok(Math.abs(motion.remainingSeconds() - (longPath.distanceMeters - step.distance) / (500 * MPS_PER_MPH)) < 1e-6);
+});
+
+test('gate waits and runway holds vary from flight to flight', () => {
+  const trip = flightPath([{latitude: 41.8789, longitude: -87.6359}, {latitude: 43.0389, longitude: -87.9065}, {latitude: 42.3314, longitude: -83.0458}]);
+  const waits = [1, 2, 3].flatMap(seed => new FlightMotion(measurePath(trip.coordinates), trip.profile, { realistic: true, gateMinutes: 30, seed }).stops);
+  const gates = waits.filter(s => s.kind === 'boarding').map(s => s.dwell), holds = waits.filter(s => s.kind === 'holding').map(s => s.dwell);
+  assert.ok(gates.every(d => d >= 30 * 60 && d <= 30 * 60 * 1.4));
+  assert.equal(new Set(gates.map(Math.round)).size, gates.length, 'No two gate waits are the same.');
+  assert.equal(new Set(holds.map(Math.round)).size, holds.length, 'No two runway holds are the same.');
 });

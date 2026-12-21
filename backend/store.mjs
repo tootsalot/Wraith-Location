@@ -15,7 +15,9 @@ export const defaults = () => ({
     notifications: { enabled: true, arrived: true, attention: true, autoPaused: true, reconnected: true },
     routeMode: 'drive',
     realisticMotion: true,
-    routeSpeeds: { drive: 70, bike: 14, walk: 3.2 },
+    routeSpeeds: { drive: 70, bike: 14, walk: 3.2, fly: 520 },
+    gateMinutes: 45,
+    travelGuardrails: true,
     dismissedWifiPrompts: [],
   }
 });

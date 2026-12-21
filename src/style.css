@@ -121,6 +121,7 @@ svg.lucide { width: 16px; height: 16px; flex: none; }
 .field-label { display: block; margin: 0 0 6px; color: var(--muted); font-size: 12px; }
 .settings-note { color: var(--muted); font-size: 13px; line-height: 1.5; }
 .action-hint { margin-top: 8px; color: var(--muted); font-size: 12px; text-align: center; }
+.action-hint.guide-warning, .settings-note.guide-warning { color: var(--warn); }
 .switch { appearance: none; position: relative; width: 38px; height: 22px; margin: 0; flex: none; border-radius: 999px; background: var(--line-strong); cursor: pointer; transition: background 0.15s; }
 .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.15s; }
 .switch:checked { background: var(--accent); }
@@ -258,7 +259,7 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .recent-place > svg { color: var(--faint); width: 15px; height: 15px; }
 
 /* Route mode */
-.travel-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 16px; }
+.travel-modes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 16px; }
 .travel-modes button { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 9px 0 8px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--muted); font-size: 12px; font-weight: 500; }
 .travel-modes button svg { width: 18px; height: 18px; }
 .travel-modes button:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
@@ -314,6 +315,8 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .map-controls > .map-button { border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .zoom-buttons .map-button + .map-button { border-top: 1px solid var(--line); }
 .map-button:hover { color: var(--accent); }
+.map-button:disabled { color: var(--muted); opacity: 0.5; cursor: default; }
+.map-button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 .map-error { position: absolute; top: 14px; left: 50%; z-index: 500; transform: translateX(-50%); display: flex; align-items: center; gap: 9px; padding: 9px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--muted); font-size: 13px; box-shadow: var(--shadow); }
 .map-footer { position: absolute; left: 0; bottom: 0; z-index: 450; padding: 2px 8px; background: color-mix(in srgb, var(--surface) 82%, transparent); color: var(--muted); font-size: 11px; }
 

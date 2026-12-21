@@ -3,6 +3,17 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.4.0 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 195 unit tests pass and the interface builds. |
+| `npm run test:renderer-session` | Passes: route stops, plan/start/pause/resume, Wi-Fi prompt and handoff, live-update stability. It uses a fake phone and doesn't cover Fly. |
+| Browser preview | Fly shows its cruise speed, gate wait and offline planning note, Keep travel believable is on by default, and Follow phone location explains itself when no phone holds a location. No page errors. |
+| Refused input | A flight between two stops about 3 km apart is refused with "Flight stops must be at least 20 km apart." |
+| Real phone | Not yet tested: Fly, Keep travel believable and Follow phone location. |
+| Release check | `scripts/release-notes.mjs --tag v0.4.0` matches package.json and CHANGELOG.md. |
+
 ## 0.3.2 (Windows x64)
 
 | Check | Result |

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { place, text, geocoderUrl } from './validation.mjs';
 import { Router, measurePath, pointAlong, normalizeRoute } from './routing.mjs';
-import { Motion, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS } from './motion.mjs';
+import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS } from './motion.mjs';
 import { parseGpx, toGpx } from './gpx.mjs';
 import { MPS_PER_MPH, offsetPoint, distanceBetween } from './geo.mjs';
 
@@ -309,6 +309,7 @@ export class Controller extends EventEmitter {
   }
   async applyLocation(input, route = null, options = null) {
     const point = place(input);
+    this.assertNoJump(input?.deviceId, point);
     return this.exclusive(async () => {
       const device = this.device(input.deviceId);
       const previous = this.state.session;
@@ -325,7 +326,7 @@ export class Controller extends EventEmitter {
       // Journal before device mutation, so a crash cannot discard an unresolved session.
       try { await this.persist(); }
       catch (error) { this.state.session = previous; throw error; }
-      this.state.route = route ? { id: route.id, deviceId: device.id, status: 'starting', mode: options.mode, realistic: options.realistic, topSpeedMph: options.topSpeedMph, speedMph: 0, limitMph: null, limitPosted: false, waiting: false, distanceMeters: route.distanceMeters, traveledMeters: 0, remainingSeconds: options.remainingSeconds, point, message: 'Sending the route start to your phone…', ...(options.extra || {}) } : null;
+      this.state.route = route ? { id: route.id, deviceId: device.id, status: 'starting', mode: options.mode, realistic: options.realistic, topSpeedMph: options.topSpeedMph, speedMph: 0, limitMph: null, limitPosted: false, waiting: false, distanceMeters: route.distanceMeters, traveledMeters: 0, remainingSeconds: options.remainingSeconds, ...(options.gateMinutes ? { gateMinutes: options.gateMinutes } : {}), point, message: 'Sending the route start to your phone…', ...(options.extra || {}) } : null;
       if (!route) { this.motion = null; this.wander = null; }
       this.notify();
       this.resumeSessionId = wasLive ? current.id : null;
@@ -498,21 +499,38 @@ export class Controller extends EventEmitter {
     const mode = route.provider === 'gpx' && MODES[input.mode] ? input.mode : MODES[route.mode] ? route.mode : 'drive';
     if (input.realistic != null && typeof input.realistic !== 'boolean') throw new Error('Invalid realistic motion setting.');
     if (input.topSpeedMph != null && !Number.isFinite(input.topSpeedMph)) throw new Error('Invalid route speed.');
+    if (input.gateMinutes != null && !Number.isFinite(input.gateMinutes)) throw new Error('Invalid gate wait.');
     // Older callers without options keep the original constant 45 mph playback.
     const realistic = input.realistic ?? false;
-    return { mode, realistic, topSpeedMph: clampSpeedMph(mode, input.topSpeedMph ?? (realistic ? MODES[mode].defaultMph : CONSTANT_SPEED_MPH)) };
+    const guarded = this.guarded();
+    if (guarded && mode === 'fly' && !realistic) throw new Error('Turn on Realistic motion for flights, or turn off Travel guardrails in Settings.');
+    let topSpeedMph = clampSpeedMph(mode, input.topSpeedMph ?? (realistic ? MODES[mode].defaultMph : CONSTANT_SPEED_MPH));
+    if (guarded) topSpeedMph = guardSpeedMph(mode, topSpeedMph);
+    const options = { mode, realistic, topSpeedMph };
+    return mode === 'fly' ? { ...options, gateMinutes: clampGateMinutes(input.gateMinutes, guarded) } : options;
+  }
+  guarded() { return this.state.preferences.travelGuardrails !== false; }
+  wanderPace(mph) { const pace = clampSpeedMph('walk', mph); return this.guarded() ? guardSpeedMph('walk', pace) : pace; }
+  // With guardrails on, a phone that holds a location only travels to a far place; it never jumps.
+  assertNoJump(deviceId, target) {
+    const session = this.state.session;
+    if (!this.guarded() || session?.status !== 'active' || session.deviceId !== deviceId || !Number.isFinite(session.latitude)) return;
+    const meters = distanceBetween([session.longitude, session.latitude], [target.longitude, target.latitude]);
+    if (meters > JUMP_WARN_METERS) throw new Error(`That would jump your phone ${(meters / 1609.344).toFixed(1)} miles at once. Choose New route from here to travel there, or turn off Travel guardrails in Settings.`);
   }
   routeRunningMessage(route = this.state.route) {
     if (route?.kind === 'wander') return route.phase === 'walking' ? 'Walking to a new spot in the wander area. Sending a location every second.' : 'Lingering for a moment before the next walk.';
+    if (route?.mode === 'fly') return route.realistic ? 'Flying with a gate wait, taxi, takeoff, cruise and landing for each flight. Sending a location every second.' : `Flying at ${Math.round(route.topSpeedMph)} mph. Sending a location every second.`;
     const verb = MODES[route?.mode]?.verb || 'Following the road';
     return route?.realistic ? `${verb} with realistic speeds, corners and stops. Sending a location every second.` : `${verb} at ${Math.round(route?.topSpeedMph ?? CONSTANT_SPEED_MPH)} mph. Sending a location every second.`;
   }
-  async startRoute({ deviceId, routeId, realistic, topSpeedMph, mode } = {}) {
+  async startRoute({ deviceId, routeId, realistic, topSpeedMph, mode, gateMinutes } = {}) {
     const route = this.plannedRoute;
     if (!route || route.id !== routeId) throw new Error('Plan the route before starting.');
     if (this.routeLocked()) throw new Error('Restore real location before starting another route, or wait for this one to arrive.');
-    const options = this.routeOptions(route, { realistic, topSpeedMph, mode });
-    const motion = new Motion(this.routePath, route.profile, { ...options, random: this.random });
+    const options = this.routeOptions(route, { realistic, topSpeedMph, mode, gateMinutes });
+    this.assertNoJump(deviceId, pointAlong(this.routePath, 0));
+    const motion = createMotion(this.routePath, route.profile, { ...options, random: this.random });
     this.wander = null;
     // Set before the first command so a failed start can still be resumed.
     this.motion = motion;
@@ -599,7 +617,7 @@ export class Controller extends EventEmitter {
           ({ point, distance } = step);
           Object.assign(route, {
             traveledMeters: distance, remainingSeconds: this.motion.remainingSeconds(),
-            speedMph: step.speedMps / MPS_PER_MPH, waiting: step.waiting,
+            speedMph: step.speedMps / MPS_PER_MPH, waiting: step.waiting, ...(step.phase ? { flightPhase: step.phase } : {}),
             limitMph: step.limitMps == null ? null : step.limitMps / MPS_PER_MPH, limitPosted: step.posted,
           });
         }
@@ -696,13 +714,14 @@ export class Controller extends EventEmitter {
     if (!Number.isFinite(radiusMeters) || radiusMeters < 50 || radiusMeters > 3000) throw new Error('Choose a wander radius between 50 m and 3 km.');
     if (topSpeedMph != null && !Number.isFinite(topSpeedMph)) throw new Error('Invalid walking speed.');
     if (this.routeLocked()) throw new Error('Restore real location before wandering, or wait for the route to arrive.');
+    this.assertNoJump(deviceId, center);
     const id = randomUUID(), origin = { latitude: center.latitude, longitude: center.longitude };
     const wander = { id, center: origin, radiusMeters, origin, drift: new GpsDrift({ sigma: 3, tau: 20, random: this.random }), lingerUntil: this.clock(), nextLeg: null, planning: null };
     this.motion = null;
     // Set before the first command so a failed start can still be resumed.
     this.wander = wander;
     await this.applyLocation({ deviceId, ...origin, label: 'Wandering' }, { id, distanceMeters: 0 }, {
-      mode: 'walk', realistic: true, topSpeedMph: clampSpeedMph('walk', topSpeedMph ?? MODES.walk.defaultMph), remainingSeconds: null,
+      mode: 'walk', realistic: true, topSpeedMph: this.wanderPace(topSpeedMph ?? MODES.walk.defaultMph), remainingSeconds: null,
       extra: { kind: 'wander', center: origin, radiusMeters, phase: 'lingering', walkedMeters: 0, spotsVisited: 0 },
     });
     if (this.closing || this.suspended || this.state.session?.status !== 'active' || this.state.route?.status !== 'starting') return this.snapshot();
@@ -881,6 +900,14 @@ export class Controller extends EventEmitter {
         speeds[mode] = clampSpeedMph(mode, mph);
       }
       this.state.preferences.routeSpeeds = speeds;
+    }
+    if (input.gateMinutes != null) {
+      if (!Number.isFinite(input.gateMinutes)) throw new Error('Invalid gate wait.');
+      this.state.preferences.gateMinutes = clampGateMinutes(input.gateMinutes);
+    }
+    if (input.travelGuardrails != null) {
+      if (typeof input.travelGuardrails !== 'boolean') throw new Error('Invalid travel guardrails setting.');
+      this.state.preferences.travelGuardrails = input.travelGuardrails;
     }
     if (input.dismissWifiPrompt != null) {
       if (typeof input.dismissWifiPrompt !== 'string' || input.dismissWifiPrompt.length > 200) throw new Error('Invalid phone.');

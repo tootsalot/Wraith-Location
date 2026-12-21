@@ -196,7 +196,7 @@ test('forty-second Android/controller timeline keeps a healthy session active an
   let elapsed = 0;
   const epoch = Date.parse('2026-09-13T12:00:00Z');
   const {adapter, calls} = rig({override: args => args[0] === 'devices' && !connected ? {stdout: 'List of devices attached\n'} : null});
-  const saved = defaults();
+  const saved = defaults(); saved.preferences.travelGuardrails = false; // Moves far between points on purpose.
   const store = {load: async () => structuredClone(saved), save: async value => Object.assign(saved, structuredClone(value))};
   const controller = new Controller({adapters: {android: adapter}, store, now: () => epoch + elapsed});
   adapter.onSessionEnd = event => controller.sessionEnded(event);

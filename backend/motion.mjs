@@ -12,7 +12,34 @@ export const MODES = Object.freeze({
   drive: Object.freeze({ label: 'Drive', verb: 'Driving', minMph: 5, maxMph: 100, defaultMph: 70, accel: 2.0, decel: 2.8, lateral: 2.2, signalChance: 0.28, dwell: [4, 30], jitter: 2.2 }),
   bike: Object.freeze({ label: 'Bike', verb: 'Cycling', minMph: 3, maxMph: 30, defaultMph: 14, accel: 0.8, decel: 1.6, lateral: 1.8, signalChance: 0.28, dwell: [4, 25], jitter: 2.6, cruise: [0.78, 0.96] }),
   walk: Object.freeze({ label: 'Walk', verb: 'Walking', minMph: 1, maxMph: 8, defaultMph: 3.2, accel: 0.7, decel: 1.2, lateral: 0, signalChance: 0.3, dwell: [4, 25], jitter: 3, cruise: [0.86, 1] }),
+  // Flights use FlightMotion below; top speed is the cruise ground speed.
+  fly: Object.freeze({ label: 'Fly', verb: 'Flying', minMph: 150, maxMph: 650, defaultMph: 520, jitter: 3 }),
 });
+
+// Travel guardrails. Apps that guess how you travel judge it from how far the phone moves
+// between fixes, so outside these speeds a walk may read as a drive or a drive as a walk.
+// They come from public reports, not published thresholds. With guardrails on, playback
+// stays inside them; with guardrails off, the interface only warns.
+export const TRAVEL_GUIDE = Object.freeze({
+  walk: Object.freeze({ minMph: null, maxMph: 4.5 }),
+  drive: Object.freeze({ minMph: 18, maxMph: null }),
+  fly: Object.freeze({ minMph: 450, maxMph: 560 }),
+});
+// A held phone that moves farther than this in one step looks like a jump, not travel.
+export const JUMP_WARN_METERS = 1000;
+
+export function guardSpeedMph(mode, mph) {
+  const guide = TRAVEL_GUIDE[mode];
+  if (!guide || !Number.isFinite(mph)) return mph;
+  return Math.min(guide.maxMph ?? Infinity, Math.max(guide.minMph ?? -Infinity, mph));
+}
+
+export function guideWarning(mode, mph) {
+  if (!Number.isFinite(mph) || guardSpeedMph(mode, mph) === mph) return null;
+  if (mode === 'walk') return 'Above about 4.5 mph, apps may think you are driving. Most people walk 2.7 to 3.4 mph.';
+  if (mode === 'drive') return 'Below about 18 mph, apps may think you are walking.';
+  return 'Airliners cruise at about 450 to 560 mph over the ground.';
+}
 
 export function seededRandom(seed) {
   let a = seed >>> 0;
@@ -247,7 +274,186 @@ export class Motion {
   }
 }
 
+// Flight model. Each leg between stops is one flight: wait at the gate, taxi out, hold
+// short, take off, climb, cruise, descend, land and taxi in. Speeds are ground speeds.
+// With guardrails on, the gate wait is at least guardedMin: apps may look for a long airport stay.
+export const FLIGHT_GATE_MINUTES = Object.freeze({ min: 15, max: 90, defaultMinutes: 45, guardedMin: 30 });
+export const FLIGHT_HOLD_SECONDS = [30, 120];
+export const FLIGHT_GATE_EXTRA = 0.4;
+export const MIN_FLIGHT_METERS = 20000;
+const TAXI_METERS = 1500, TAXI_MPS = 8, TAXI_ACCEL = 0.8, TAXI_DECEL = 1;
+const ROLL_ACCEL = 2.2, ROTATE_MPS = 75, CLIMB_MPS = 130, CLIMB_ACCEL = 0.6, CRUISE_ACCEL = 0.2;
+const APPROACH_MPS = 72, DESCENT_DECEL = 0.15, ROLLOUT_METERS = 1300, BRAKE_DECEL = 2;
+const FLIGHT_STEP = 0.25, TABLE_STEP = 1;
+
+export const FLIGHT_PHASES = Object.freeze({
+  boarding: 'At the gate', taxiing: 'Taxiing', holding: 'Waiting for takeoff', takeoff: 'Taking off',
+  climbing: 'Climbing', cruising: 'Cruising', descending: 'Descending', landing: 'Landing', arrived: 'Arrived',
+});
+
+export function clampGateMinutes(minutes, guarded = false) {
+  const { min, max, defaultMinutes, guardedMin } = FLIGHT_GATE_MINUTES;
+  return Number.isFinite(minutes) ? Math.min(max, Math.max(guarded ? guardedMin : min, Math.round(minutes))) : defaultMinutes;
+}
+
+export class FlightMotion {
+  constructor(path, profile = null, options = {}) {
+    this.path = path;
+    this.mode = 'fly';
+    this.random = options.random || seededRandom(options.seed ?? Math.floor(Math.random() * 2 ** 32));
+    this.realistic = Boolean(options.realistic);
+    this.quiet = Boolean(options.quiet);
+    this.topSpeedMps = clampSpeedMph('fly', options.topSpeedMph ?? MODES.fly.defaultMph) * MPS_PER_MPH;
+    this.gateSeconds = clampGateMinutes(options.gateMinutes) * 60;
+    this.distance = 0; this.speed = 0; this.dwell = 0; this.dwellKind = null; this.factor = 1; this.east = 0; this.north = 0; this.airborne = false;
+    const total = path.distanceMeters;
+    const indices = Array.isArray(profile?.legs) && profile.legs.length >= 2 ? profile.legs : [0, path.coordinates.length - 1];
+    this.legs = indices.slice(1).map((end, i) => {
+      const from = path.cumulative[indices[i]], to = path.cumulative[end], length = to - from;
+      const taxi = Math.min(TAXI_METERS, length * 0.04), rollout = Math.min(ROLLOUT_METERS, length * 0.04);
+      return { from, to, taxiOut: from + taxi, touchdown: to - taxi - rollout, taxiIn: to - taxi };
+    });
+    this.legs.at(-1).to = total;
+    // Gate waits at the start of every flight and a short hold before each takeoff.
+    this.stops = this.quiet ? [] : this.legs.flatMap(leg => [
+      // Boarding never runs to the minute: each flight waits the chosen time plus up to 40% more.
+      { at: leg.from, dwell: this.gateSeconds * this.between(1, 1 + FLIGHT_GATE_EXTRA), kind: 'boarding' },
+      { at: leg.taxiOut, dwell: this.between(...FLIGHT_HOLD_SECONDS), kind: 'holding' },
+    ]);
+    this.holds = this.legs.map(leg => leg.taxiOut);
+    this.legIndex = 0; this.stopIndex = 0; this.holdIndex = 0;
+    if (!this.quiet) this.buildTable();
+  }
+  get done() { return this.distance >= this.path.distanceMeters; }
+  between(min, max) { return min + (max - min) * this.random(); }
+  gaussian() { return Math.sqrt(-2 * Math.log(1 - this.random())) * Math.cos(2 * Math.PI * this.random()); }
+  // Moving time at each distance, without waits or noise, for remaining-time estimates.
+  buildTable() {
+    const sim = new FlightMotion(this.path, null, { quiet: true, realistic: true, topSpeedMph: this.topSpeedMps / MPS_PER_MPH, random: () => 0.5 });
+    sim.legs = this.legs; sim.holds = this.holds;
+    const distances = [0], times = [0];
+    let time = 0;
+    while (!sim.done && times.length < 2_000_000) {
+      sim.advance(TABLE_STEP); time += TABLE_STEP;
+      if (sim.distance > distances.at(-1)) { distances.push(sim.distance); times.push(time); }
+    }
+    this.table = { distances, times };
+  }
+  timeAt(distance) {
+    const { distances, times } = this.table;
+    let lo = 0, hi = distances.length - 1;
+    if (distance >= distances[hi]) return times[hi];
+    while (hi - lo > 1) { const mid = (lo + hi) >>> 1; if (distances[mid] <= distance) lo = mid; else hi = mid; }
+    const span = distances[hi] - distances[lo];
+    return times[lo] + (span ? (distance - distances[lo]) / span : 0) * (times[hi] - times[lo]);
+  }
+  setOptions({ realistic, topSpeedMph } = {}) {
+    if (realistic != null) this.realistic = Boolean(realistic);
+    if (topSpeedMph != null) {
+      this.topSpeedMps = clampSpeedMph('fly', topSpeedMph) * MPS_PER_MPH;
+      if (!this.quiet) this.buildTable();
+    }
+  }
+  halt() { this.speed = 0; }
+  legAt(distance) {
+    while (this.legIndex < this.legs.length - 1 && this.legs[this.legIndex].to <= distance) this.legIndex++;
+    return this.legs[this.legIndex];
+  }
+  // Highest speed now that still lets the aircraft slow for the hold, touchdown, rollout and gate.
+  allowedSpeed(leg) {
+    const d = this.distance;
+    const limit = (gap, v, decel) => Math.sqrt(v * v + 2 * decel * Math.max(0, gap));
+    let allowed = limit(leg.to - d + 0.5, 0, TAXI_DECEL);
+    if (d < leg.taxiIn) allowed = Math.min(allowed, limit(leg.taxiIn - d, TAXI_MPS, BRAKE_DECEL));
+    if (d < leg.touchdown) allowed = Math.min(allowed, limit(leg.touchdown - d, APPROACH_MPS, DESCENT_DECEL));
+    while (this.holdIndex < this.holds.length && this.holds[this.holdIndex] < d - 0.01) this.holdIndex++;
+    const hold = this.holds[this.holdIndex];
+    if (hold != null && hold < leg.to && hold - d < TAXI_METERS) allowed = Math.min(allowed, limit(hold - d + 0.5, 0, TAXI_DECEL));
+    return allowed;
+  }
+  advance(h) {
+    const leg = this.legAt(this.distance), d = this.distance, total = this.path.distanceMeters;
+    if (d < leg.taxiOut || d >= leg.taxiIn) this.airborne = false;
+    const ground = d < leg.taxiOut || d >= leg.taxiIn;
+    const target = Math.min(ground ? TAXI_MPS : this.topSpeedMps * this.factor, this.allowedSpeed(leg));
+    const accel = ground ? TAXI_ACCEL : !this.airborne ? ROLL_ACCEL : this.speed < CLIMB_MPS ? CLIMB_ACCEL : CRUISE_ACCEL;
+    this.speed = this.speed < target ? Math.min(target, this.speed + accel * h) : Math.max(target, this.speed - 2.5 * h);
+    if (!ground && this.speed >= ROTATE_MPS) this.airborne = true;
+    let next = d + this.speed * h;
+    // Quiet runs (the time table) still stop at holds and gates, but do not wait there.
+    if (this.quiet) {
+      const hold = this.holds[this.holdIndex];
+      if (hold != null && next >= hold - 0.3 && d < hold) { next = hold; this.speed = 0; this.holdIndex++; }
+      const end = leg.to;
+      if (next >= end - 0.3 && d < end) { next = end; this.speed = 0; }
+    } else {
+      while (this.stops[this.stopIndex] && this.stops[this.stopIndex].at < d - 0.01) this.stopIndex++;
+      const stop = this.stops[this.stopIndex];
+      if (stop && next >= stop.at - 0.3) { next = Math.max(d, stop.at); this.speed = 0; this.dwell = stop.dwell; this.dwellKind = stop.kind; this.stopIndex++; }
+      else if (next >= leg.to - 0.3 && leg.to < total) next = leg.to;
+    }
+    this.distance = Math.min(total, next);
+  }
+  updateNoise(h) {
+    this.factor = Math.min(1.03, Math.max(0.97, this.factor + 0.02 * (1 - this.factor) * h + 0.004 * Math.sqrt(h) * this.gaussian()));
+    const tau = 10, kick = MODES.fly.jitter * Math.sqrt(2 * h / tau);
+    this.east += -this.east / tau * h + kick * this.gaussian();
+    this.north += -this.north / tau * h + kick * this.gaussian();
+  }
+  step(seconds) {
+    const total = this.path.distanceMeters;
+    if (!this.realistic) {
+      this.distance = Math.min(total, this.distance + this.topSpeedMps * seconds);
+      this.speed = this.done ? 0 : this.topSpeedMps; this.dwell = 0;
+      return this.result(false);
+    }
+    let remaining = seconds;
+    while (remaining > 1e-9 && !this.done) {
+      const h = Math.min(FLIGHT_STEP, remaining); remaining -= h;
+      this.updateNoise(h);
+      if (this.dwell > 0) { this.dwell = Math.max(0, this.dwell - h); this.speed = 0; continue; }
+      this.advance(h);
+    }
+    if (this.done) { this.speed = 0; this.dwell = 0; }
+    return this.result(true);
+  }
+  phase() {
+    if (this.done) return 'arrived';
+    if (this.dwell > 0) return this.dwellKind;
+    const leg = this.legAt(this.distance), d = this.distance;
+    if (d < leg.taxiOut || d >= leg.taxiIn) return 'taxiing';
+    if (d >= leg.touchdown) return 'landing';
+    if (!this.airborne) return 'takeoff';
+    if (this.speed >= this.topSpeedMps * 0.95) return 'cruising';
+    return d > (leg.from + leg.to) / 2 ? 'descending' : 'climbing';
+  }
+  result(jitter) {
+    const exact = pointAlong(this.path, this.distance);
+    return {
+      distance: this.distance,
+      speedMps: this.speed,
+      waiting: this.dwell > 0,
+      limitMps: null,
+      posted: false,
+      phase: this.realistic ? this.phase() : (this.done ? 'arrived' : 'cruising'),
+      point: jitter && !this.done ? offsetPoint(exact, this.east, this.north) : exact,
+    };
+  }
+  remainingSeconds() {
+    const d = this.distance, total = this.path.distanceMeters;
+    if (!this.realistic) return (total - d) / this.topSpeedMps;
+    let seconds = this.table.times.at(-1) - this.timeAt(d) + this.dwell;
+    for (let i = this.stopIndex; i < this.stops.length; i++) if (this.stops[i].at >= d - 0.01) seconds += this.stops[i].dwell;
+    return seconds;
+  }
+}
+
+// Playback for a route: flights get the flight model, everything else the road model.
+export function createMotion(path, profile, options = {}) {
+  return options.mode === 'fly' ? new FlightMotion(path, profile, options) : new Motion(path, profile, options);
+}
+
 // Expected trip time before playback. Uses a fixed seed so the estimate is stable while editing.
 export function estimateSeconds(path, profile, options) {
-  return new Motion(path, profile, { ...options, seed: 1 }).remainingSeconds();
+  return createMotion(path, profile, { ...options, seed: 1 }).remainingSeconds();
 }

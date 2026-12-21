@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { place, text } from './validation.mjs';
-import { measurePath, MPS_PER_MPH } from './geo.mjs';
-import { MODES, CONSTANT_SPEED_MPH, estimateSeconds } from './motion.mjs';
+import { measurePath, pointAlong, distanceBetween, MPS_PER_MPH } from './geo.mjs';
+import { MODES, CONSTANT_SPEED_MPH, MIN_FLIGHT_METERS, estimateSeconds } from './motion.mjs';
 import { USER_AGENT } from './version.mjs';
 
 export { distanceBetween, measurePath, pointAlong } from './geo.mjs';
@@ -11,6 +11,7 @@ export const ROUTE_SPEED_MPS = CONSTANT_SPEED_MPH * MPS_PER_MPH;
 const VALHALLA_URL = 'https://valhalla1.openstreetmap.de';
 const VALHALLA_COSTING = { drive: 'auto', bike: 'bicycle', walk: 'pedestrian' };
 const OSRM_URLS = { drive: 'https://router.project-osrm.org', bike: 'https://routing.openstreetmap.de/routed-bike', walk: 'https://routing.openstreetmap.de/routed-foot' };
+const FLIGHT_POINT_SPACING_METERS = 5000;
 const TRACE_CHUNK_POINTS = 4000, TRACE_CHUNK_METERS = 150000, TRACE_MAX_CHUNKS = 8;
 const MAX_BODY = 8_000_000;
 
@@ -88,7 +89,15 @@ export function normalizeRoute(input) {
     if (!Array.isArray(signals) || signals.length > 50000 || !signals.every(i => Number.isInteger(i) && i >= 0 && i <= last)) throw new Error('Invalid traffic signal data.');
     profile.signals = signals.slice();
   }
-  const provider = ['valhalla', 'osrm', 'gpx'].includes(input.provider) ? input.provider : 'gpx';
+  // A flight keeps the path index of each stop, so playback knows where every flight lands.
+  if (input.profile?.legs != null) {
+    const legs = input.profile.legs;
+    if (!Array.isArray(legs) || legs.length !== input.waypoints.length || legs[0] !== 0 || legs.at(-1) !== last ||
+      !legs.every((index, i) => Number.isInteger(index) && (i === 0 || index > legs[i - 1]))) throw new Error('Invalid flight data.');
+    profile.legs = legs.slice();
+  }
+  const provider = ['valhalla', 'osrm', 'gpx', 'flight'].includes(input.provider) ? input.provider : 'gpx';
+  if (provider === 'flight' && (mode !== 'fly' || !profile.legs)) throw new Error('Invalid flight data.');
   return {
     id: typeof input.id === 'string' && input.id.length <= 64 ? input.id : randomUUID(),
     ...(input.name ? { name: text(input.name, 'Route', 120) } : {}),
@@ -96,6 +105,23 @@ export function normalizeRoute(input) {
     distanceMeters: path.distanceMeters,
     durationSeconds: estimateSeconds(path, profile, { mode, realistic: true, topSpeedMph: MODES[mode].defaultMph }),
   };
+}
+
+// Flights need no routing service: each leg is the great-circle path between two stops,
+// split into short segments so the map draws the curve. Nothing is sent online.
+export function flightPath(waypoints) {
+  const coordinates = [], legs = [0];
+  for (let i = 1; i < waypoints.length; i++) {
+    const from = [waypoints[i - 1].longitude, waypoints[i - 1].latitude], to = [waypoints[i].longitude, waypoints[i].latitude];
+    if (distanceBetween(from, to) < MIN_FLIGHT_METERS) throw new Error(`Flight stops must be at least ${MIN_FLIGHT_METERS / 1000} km apart. Move stop ${i + 1} farther from stop ${i}.`);
+    const leg = measurePath([from, to]), pieces = Math.ceil(leg.distanceMeters / FLIGHT_POINT_SPACING_METERS);
+    for (let j = i === 1 ? 0 : 1; j <= pieces; j++) {
+      const point = j === pieces ? { longitude: to[0], latitude: to[1] } : pointAlong(leg, leg.distanceMeters * j / pieces);
+      coordinates.push([round6(point.longitude), round6(point.latitude)]);
+    }
+    legs.push(coordinates.length - 1);
+  }
+  return { provider: 'flight', coordinates, profile: { spans: [], legs } };
 }
 
 export class Router {
@@ -120,9 +146,10 @@ export class Router {
     return data;
   }
   async plan(input, { mode = 'drive' } = {}) {
-    if (!MODES[mode]) throw new Error('Choose drive, bike or walk.');
+    if (!MODES[mode]) throw new Error('Choose drive, bike, walk or fly.');
     if (!Array.isArray(input) || input.length < 2 || input.length > 12) throw new Error('Add between 2 and 12 route stops.');
     const waypoints = input.map(p => place(p));
+    if (mode === 'fly') return normalizeRoute({ id: randomUUID(), mode, waypoints, ...flightPath(waypoints) });
     if (this.now() - this.lastRequest < 1000) throw new Error('Wait a second before planning another route.');
     this.lastRequest = this.now();
     let planned, primaryError;
