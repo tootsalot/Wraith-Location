@@ -465,3 +465,28 @@ test('idle USB handoff selects verified Wi-Fi without sending any location', asy
   assert.equal(c.state.session, null); assert.equal(c.state.devices[0].serial, wifiPhone.serial);
   assert.deepEqual(calls, ['persist']);
 });
+
+test('a Tailscale address belongs to one USB iPhone, is validated, persists and can be cleared', async () => {
+  const {c, adapter, store, setDevices} = await fixture();
+  c.adapters.ios = {status: async () => ({available: true}), list: async () => []};
+  const iphone = {...phone, id: 'ios:00008030-0000000000000001', serial: '00008030-0000000000000001', platform: 'ios', name: 'Test iPhone', osVersion: '27.0'};
+  for (const bad of ['192.168.1.20', '100.128.0.1', 'phone.tail1234.ts.net', '100.64.0.2:49152', 7]) await assert.rejects(c.setTailscaleAddress(bad), /Tailscale address/);
+  await assert.rejects(c.setTailscaleAddress('100.64.0.2'), /by USB first/);
+  assert.equal(c.state.preferences.tailscale, null);
+  setDevices([iphone]); adapter.list = async () => [iphone]; await c.scanDevices();
+  await c.setTailscaleAddress(' 100.64.0.2 ');
+  const saved = {host: '100.64.0.2', serial: iphone.serial, name: 'Test iPhone', osVersion: '27.0'};
+  assert.deepEqual(store.data.preferences.tailscale, saved);
+  assert.deepEqual(c.adapters.ios.tailscale, saved);
+  store.load = async () => structuredClone(store.data);
+  const reopened = new Controller({adapters: {ios: {}}, store}); await reopened.load();
+  assert.deepEqual(reopened.adapters.ios.tailscale, saved);
+  store.load = async () => ({...store.data, preferences: {...store.data.preferences, tailscale: {...saved, host: '8.8.8.8'}}});
+  const edited = new Controller({adapters: {ios: {}}, store}); await edited.load();
+  assert.equal(edited.adapters.ios.tailscale, null);
+  c.state.session = {platform: 'ios', connection: 'wifi', deviceId: iphone.id, status: 'active'};
+  await assert.rejects(c.setTailscaleAddress(null), /Restore/);
+  c.state.session = null;
+  await c.setTailscaleAddress(null);
+  assert.equal(store.data.preferences.tailscale, null); assert.equal(c.adapters.ios.tailscale, null);
+});

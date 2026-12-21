@@ -1,6 +1,6 @@
 # Wraith design brief
 
-Status: version 0.4.0. See `validation.md` for what has been checked and
+Status: version 0.5.0. See `validation.md` for what has been checked and
 `hardware-test-matrix.md` for real-device results.
 
 ## Product

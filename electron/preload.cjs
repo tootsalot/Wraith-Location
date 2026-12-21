@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('wraith', Object.freeze({
   switchToWifi: id => invoke('switchToWifi', id),
   setConnection: value => invoke('setConnection', value),
   connectWifi: value => invoke('connectWifi', value),
+  setTailscaleAddress: value => invoke('setTailscaleAddress', value),
   scanDevices: () => invoke('scanDevices'),
   prepareDevice: id => invoke('prepareDevice', id),
   applyLocation: point => invoke('applyLocation', point),

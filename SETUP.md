@@ -8,11 +8,11 @@ Download the installer for your computer from the [latest release](https://githu
 
 | Your computer | Installer |
 | --- | --- |
-| Mac with an Apple chip (M1 or newer) | `Wraith-0.4.0-mac-arm64.dmg` |
-| Mac with an Intel processor | `Wraith-0.4.0-mac-x64.dmg` |
-| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.4.0-win-x64.exe` |
-| Ubuntu or Debian, 64-bit | `Wraith-0.4.0-linux-amd64.deb` |
-| Other Linux, 64-bit | `Wraith-0.4.0-linux-x86_64.AppImage` |
+| Mac with an Apple chip (M1 or newer) | `Wraith-0.3.2-mac-arm64.dmg` from [Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2); 0.5.0 has no installer for these Macs yet |
+| Mac with an Intel processor | `Wraith-0.5.0-mac-x64.dmg` |
+| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.5.0-win-x64.exe` |
+| Ubuntu or Debian, 64-bit | `Wraith-0.5.0-linux-amd64.deb` |
+| Other Linux, 64-bit | `Wraith-0.5.0-linux-x86_64.AppImage` |
 
 On Mac, **Apple menu → About This Mac** identifies the chip. On Windows, look at **Settings → System → About → System type**. Windows ARM and ARM Linux are not release targets. Native builds are checked on macOS 15, Windows Server 2025 and Ubuntu 24.04; other OS versions have not been rehearsed.
 
@@ -143,6 +143,21 @@ Keep both devices on the same network and leave USB connected until Wraith confi
 4. Close the panel. Choose **Prepare** if needed, then set a location or start a route normally. Keep Wraith open and the computer awake.
 
 If the iPhone does not appear, reconnect USB and enable **Show this iPhone when on Wi-Fi** in Finder (Mac) or **Show this device when on Wi-Fi** in Apple Devices (Windows), then Apply. Unlock the iPhone and refresh Wraith. First-time trust still requires a cable; this is not wireless pairing with an untrusted iPhone. iOS 17.4+ is required. [Upstream iPhone network transport guide](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md).
+
+### iPhone over Tailscale (experimental)
+
+**The iPhone must be on Wi-Fi. Cellular alone doesn't work:** in testing, Wraith couldn't connect while the iPhone's Wi-Fi was off.
+
+Use this when your Wi-Fi keeps devices apart, as many apartment, campus and guest networks do. It is designed to work when the iPhone is on a different Wi-Fi network from your computer too, but nobody has tested that yet. It needs iOS 17.4 or later and [Tailscale](https://tailscale.com/download) on both this computer and the iPhone, signed in to the same tailnet. Setting a location has worked on a real iPhone from Windows. It **has not been tested from Mac or Linux yet**.
+
+1. Turn Tailscale on for both devices. In the iPhone's Tailscale app, copy its address. It starts with `100.`.
+2. Connect the iPhone by USB, open **Settings**, paste the address under **iPhone over Tailscale** and choose **Save address**.
+3. Set a location over USB once, so the iPhone's developer tools are ready.
+4. Choose **Switch to Wi-Fi** and wait for **Connected over Wi-Fi** before unplugging.
+
+The first switch creates a second pairing between this computer and the iPhone, which stays until you remove it. Its key is saved on this computer as `remote_<device id>` in the `.pymobiledevice3` folder in your home folder. Phones without a saved address never get this pairing. **Clear** in Settings stops Wraith from using the address but doesn't remove the pairing.
+
+Wraith tries the Tailscale address first, then the ordinary Wi-Fi connection. It accepts only Tailscale addresses, because Tailscale is what proves the device at that address is yours. If the iPhone has restarted, Wraith may need up to two minutes to find it again: keep it unlocked and on Wi-Fi with Tailscale on. If it still doesn't answer, connect it by USB and choose **Switch to Wi-Fi** again.
 
 ### Android on Mac or Windows
 

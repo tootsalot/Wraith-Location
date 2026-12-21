@@ -408,6 +408,205 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(lockdown.__aexit__.await_count, 2)
 
+    PHONE = "00008030-0000000000000001"
+    TAILSCALE = {"host": "100.64.0.2", "udid": PHONE, "name": "Test phone", "osVersion": "27.0"}
+
+    def tailscale_ready(self, paired=True):
+        for item in (patch.object(bridge_module, "tailscale_running", return_value=True),
+                     patch.object(bridge_module, "iter_remote_paired_identifiers", lambda: [self.PHONE] if paired else [])):
+            item.start()
+            self.addCleanup(item.stop)
+
+    async def no_bonjour(self, **_kwargs):
+        if False:
+            yield None
+
+    def test_only_tailscale_addresses_are_accepted(self):
+        for host in ("192.168.1.20", "100.128.0.1", "phone.example", "100.64.0.2/x", "", 7):
+            with self.assertRaises(ValueError):
+                bridge_module.tailscale_target({"tailscale": {**self.TAILSCALE, "host": host}})
+        for host in ("100.64.0.2", "100.127.255.254", "fd7a:115c:a1e0::5"):
+            self.assertEqual(bridge_module.tailscale_target({"tailscale": {**self.TAILSCALE, "host": host}})["host"], host)
+        self.assertIsNone(bridge_module.tailscale_target({"connection": "wifi"}))
+
+    async def test_tailscale_address_is_never_dialled_while_tailscale_is_off(self):
+        with patch.object(bridge_module, "tailscale_running", return_value=False), \
+                patch.object(bridge_module.asyncio, "open_connection", AsyncMock()) as dial:
+            with self.assertRaisesRegex(ConnectionError, "Tailscale is not connected"):
+                await bridge_module.TailscaleRoute().open(self.TAILSCALE)
+        dial.assert_not_awaited()
+
+    def test_pairing_accepts_only_the_right_proof(self):
+        from srptools import SRPContext, SRPServerSession
+        from srptools.constants import PRIME_3072, PRIME_3072_GEN
+        import hashlib
+        def context(pin):
+            return SRPContext("Pair-Setup", password=pin, prime=PRIME_3072, generator=PRIME_3072_GEN, hash_func=hashlib.sha512)
+        salt = "80" + "11" * 15
+        for pin in ("000000", "123456"):
+            server_context = context(pin)
+            verifier = server_context.get_common_password_verifier(server_context.get_common_password_hash(bytes.fromhex(salt)))
+            phone = SRPServerSession(server_context, password_verifier=verifier)
+            computer = bridge_module.tunnel_service.SRPClientSession(context("000000"))
+            computer.process(phone.public, salt)
+            phone.process(computer.public, salt)
+            # Exactly how the pinned library passes the phone's reply.
+            reply = bytes.fromhex(phone.key_proof_hash).hex().encode()
+            if pin == "000000":
+                self.assertTrue(computer.verify_proof(reply))
+            else:
+                with self.assertRaisesRegex(ConnectionError, "pairing secret"):
+                    computer.verify_proof(reply)
+            with self.assertRaisesRegex(ConnectionError, "pairing secret"):
+                computer.verify_proof(b"")
+
+    async def test_silent_tailscale_phone_answers_quickly_and_searches_only_once(self):
+        self.tailscale_ready()
+        async def silent(_host, _port):
+            await asyncio.sleep(3600)
+        route = bridge_module.TailscaleRoute()
+        loop = asyncio.get_running_loop()
+        with patch.object(bridge_module.asyncio, "open_connection", silent), \
+                patch.multiple(bridge_module, ROUTE_TIMEOUT=0.05, SEARCH_CONNECT_TIMEOUT=0.01, SEARCH_WORKERS=5, LAST_PORT=49152 + 20):
+            started = loop.time()
+            with self.assertRaisesRegex(ConnectionError, "searching"):
+                await route.open(self.TAILSCALE)
+            self.assertLess(loop.time() - started, 1)
+            await route.search
+            finished = route.search
+            for _ in range(2):
+                with self.assertRaisesRegex(ConnectionError, "on Wi-Fi, not cellular, with Tailscale on"):
+                    await route.open(self.TAILSCALE)
+            self.assertIs(route.search, finished)
+            route.allow_search("100.64.0.2")
+            with self.assertRaisesRegex(ConnectionError, "searching"):
+                await route.open(self.TAILSCALE)
+            await route.search
+
+    async def test_moved_port_is_found_in_the_background_and_reused(self):
+        self.tailscale_ready()
+        async def dial(_host, port):
+            if port not in (49160, 49170):
+                raise ConnectionRefusedError()
+            return None, SimpleNamespace(close=lambda: None)
+        attempts = []
+        class Service:
+            def __init__(self, _udid, _host, port):
+                self.port = port
+            async def connect(self, autopair):
+                attempts.append((self.port, autopair))
+                if self.port != 49170:
+                    raise ConnectionResetError("another service")
+            async def close(self):
+                pass
+        route = bridge_module.TailscaleRoute()
+        with patch.object(bridge_module.asyncio, "open_connection", dial), \
+                patch.multiple(bridge_module, RemotePairingTunnelService=Service, SEARCH_WORKERS=5, LAST_PORT=49152 + 100):
+            with self.assertRaisesRegex(ConnectionError, "searching"):
+                await route.open(self.TAILSCALE)
+            await route.search
+            self.assertEqual((await route.open(self.TAILSCALE)).port, 49170)
+        self.assertIn((49160, False), attempts)
+        self.assertTrue(all(autopair is False for _, autopair in attempts))
+
+    async def test_tailscale_discovery_reports_why_and_still_offers_local_wifi(self):
+        self.tailscale_ready(paired=False)
+        bridge = bridge_module.Bridge()
+        params = {"connection": "wifi", "tailscale": self.TAILSCALE}
+        with patch.object(bridge_module, "get_mobdev2_lockdowns", self.no_bonjour):
+            [phone] = await bridge.dispatch("discover", params)
+        self.assertEqual((phone["state"], phone["serial"]), ("offline", self.PHONE))
+        self.assertIn("Switch to Wi-Fi", phone["detail"])
+        local = {"serial": self.PHONE, "state": "ready", "detail": "Wi-Fi connected."}
+        other = {"serial": "another-phone", "state": "ready"}
+        bridge.discover_direct = AsyncMock(return_value=[local, other])
+        self.assertEqual(await bridge.dispatch("discover", params), [local, other])
+        bridge.route.open = AsyncMock(return_value=SimpleNamespace(close=AsyncMock()))
+        phone, second = await bridge.dispatch("discover", params)
+        self.assertEqual((phone["name"], phone["state"], phone["detail"], second), ("Test phone", "ready", "Connected through Tailscale.", other))
+        bridge.discover_direct = AsyncMock(side_effect=OSError("no local network"))
+        [phone] = await bridge.dispatch("discover", params)
+        self.assertEqual(phone["state"], "ready")
+
+    async def test_without_a_saved_address_wifi_never_pairs_or_dials_tailscale(self):
+        lockdown = AsyncMock(paired=True)
+        lockdown.__aenter__.return_value = lockdown
+        bridge = bridge_module.Bridge()
+        bridge.route.open = AsyncMock()
+        with patch.object(bridge_module, "usb_lockdown", AsyncMock(return_value=lockdown)), \
+                patch.object(bridge_module, "get_mobdev2_lockdowns", self.no_bonjour), \
+                patch.object(bridge_module, "encrypted_tunnel_works", return_value=True), \
+                patch.object(bridge_module, "pair_for_tailscale", AsyncMock()) as pair:
+            self.assertNotIn("tailscale", await bridge.dispatch("enable-wifi", {"udid": self.PHONE}))
+            self.assertEqual(await bridge.dispatch("discover", {"connection": "wifi"}), [])
+            pair.assert_not_awaited()
+            bridge.route.open.assert_not_awaited()
+            result = await bridge.dispatch("enable-wifi", {"udid": self.PHONE, "tailscale": self.TAILSCALE})
+            self.assertEqual(result["tailscale"], {"paired": True})
+            pair.reset_mock()
+            with patch.object(bridge_module, "encrypted_tunnel_works", return_value=False):
+                result = await bridge.dispatch("enable-wifi", {"udid": self.PHONE, "tailscale": self.TAILSCALE})
+            self.assertIn("cannot open the encrypted connection", result["tailscale"]["error"])
+            pair.assert_not_awaited()
+            pair.side_effect = TimeoutError()
+            result = await bridge.dispatch("enable-wifi", {"udid": self.PHONE, "tailscale": self.TAILSCALE})
+            self.assertTrue(result["enabled"])
+            self.assertFalse(result["tailscale"]["paired"])
+
+    async def test_tailscale_session_uses_its_own_tunnel_checks_identity_and_skips_lockdown(self):
+        for connected in (self.PHONE, "00008030-0000000000000002"):
+            service = SimpleNamespace(close=AsyncMock())
+            bridge = bridge_module.Bridge()
+            bridge.route.open = AsyncMock(return_value=service)
+            bridge.ensure_image = AsyncMock()
+            providers = []
+            class Tunnel:
+                rsd = object()
+                def __init__(self, **_kwargs):
+                    pass
+                async def __aenter__(self):
+                    providers.append(await bridge_module.strict_usb_provider(BridgeTests.PHONE, False))
+                    return SimpleNamespace(udid=connected)
+                async def __aexit__(self, *_args):
+                    pass
+            class Service:
+                def __init__(self, _value):
+                    self.dtx = SimpleNamespace(_closed=False, wait_disconnected=asyncio.Event().wait)
+                    self.set = AsyncMock()
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_args):
+                    pass
+            params = {"connection": "wifi", "tailscale": self.TAILSCALE, "udid": self.PHONE, "latitude": 1, "longitude": 2}
+            with patch.object(bridge_module.userspace_tunnel, "UserspaceRsdTunnel", Tunnel), \
+                    patch.object(bridge_module, "DvtProvider", Service), patch.object(bridge_module, "LocationSimulation", Service), \
+                    patch.object(bridge_module, "connection_lockdown", AsyncMock(side_effect=AssertionError("lockdown"))), \
+                    patch.object(bridge_module, "emit"):
+                if connected != self.PHONE:
+                    with self.assertRaisesRegex(RuntimeError, "does not match"):
+                        await bridge.dispatch("set", params)
+                    service.close.assert_awaited()
+                    continue
+                self.assertTrue((await bridge.dispatch("set", params))["applied"])
+                self.assertTrue((await bridge.dispatch("set", {**params, "latitude": 3}))["applied"])
+                bridge.route.open.assert_awaited_once()
+                bridge.ensure_image.assert_awaited_once()
+                await bridge.close_session(False)
+            self.assertEqual(providers, [(service, None)])
+            service.close.assert_awaited()
+
+    async def test_unreachable_tailscale_falls_back_to_local_wifi_then_names_the_tailscale_problem(self):
+        bridge = bridge_module.Bridge()
+        bridge.route.open = AsyncMock(side_effect=ConnectionError("did not answer at 100.64.0.2"))
+        params = {"connection": "wifi", "tailscale": self.TAILSCALE, "udid": self.PHONE}
+        bridge.prepare = AsyncMock(return_value={"ready": True})
+        self.assertEqual(await bridge.dispatch("prepare", params), {"ready": True})
+        for error in (ConnectionError("not found on Wi-Fi"), TimeoutError()):
+            bridge.prepare = AsyncMock(side_effect=error)
+            for method in ("prepare", "set"):
+                with self.assertRaisesRegex(ConnectionError, "100.64.0.2"):
+                    await bridge.dispatch(method, {**params, "latitude": 1, "longitude": 2})
+
     def test_missing_usbmuxd_names_the_fix_for_each_platform(self):
         class ConnectionFailedToUsbmuxdError(Exception):
             pass

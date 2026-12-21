@@ -307,6 +307,7 @@ $('#app').innerHTML = `
       </div>
     </div>
     <div class="settings-group"><h3>Location sessions</h3><label class="setting-row"><span><strong>Restore on quit</strong><small>Wraith tries to stop location simulation before it closes. Keep the phone connected.</small></span><input id="restore-preference" type="checkbox" class="switch" /></label></div>
+    <form id="tailscale-form" class="settings-group" novalidate><h3>iPhone over Tailscale (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. The iPhone must be on Wi-Fi; it disconnects on cellular alone. Needs Tailscale on this computer and the iPhone, signed in to the same tailnet.</p><label class="field-label" for="tailscale-address">iPhone's Tailscale address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
     <div class="settings-group"><h3>Device tools</h3><div id="runtime-status"></div><button id="install-runtime" class="secondary-button">${icon('download')} Prepare device tools</button><p class="settings-note">First-time preparation may need an internet connection.</p></div>
     <form id="provider-form" class="settings-group"><h3>Place search</h3><label class="field-label" for="provider-url">Photon-compatible endpoint</label><input id="provider-url" class="text-input" type="url" required placeholder="https://photon.komoot.io/api/" /><p class="settings-note">Search runs only when you submit. Map tiles come from OpenStreetMap. With a Geoapify key, search uses Geoapify and falls back to this endpoint.</p><div class="button-row"><button type="submit" class="secondary-button compact">Save endpoint</button><button id="reset-provider" type="button" class="text-button">Reset</button></div></form>
     <div class="settings-group"><h3>Free API keys</h3>
@@ -865,6 +866,10 @@ function renderRuntime() {
   setContent('#install-runtime', `${icon(pending ? 'loader-circle' : 'download', pending ? 'spin' : '')} ${pending ? 'Preparing…' : isPreview ? 'Available in the desktop app' : 'Prepare device tools'}`);
   if (document.activeElement !== $('#restore-preference')) $('#restore-preference').checked = state.preferences.restoreOnQuit !== false;
   if (document.activeElement !== $('#guardrails-preference')) $('#guardrails-preference').checked = guarded();
+  const tailscale = state.preferences.tailscale;
+  setContent('#tailscale-status', tailscale ? `Saved for ${esc(tailscale.name)}. To set it up, or if the phone stops answering, connect it by USB and choose <strong>Switch to Wi-Fi</strong>.` : 'Copy the address from the Tailscale app on the iPhone, then connect the iPhone by USB and save it here.');
+  $('#tailscale-save').disabled = $('#tailscale-clear').disabled = pending || state.busy;
+  $('#tailscale-clear').hidden = !tailscale;
   const drift = state.preferences.drift || 'subtle';
   document.querySelectorAll('[data-drift-choice]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.driftChoice === drift)));
   const notifications = state.preferences.notifications || {};
@@ -1055,7 +1060,7 @@ $('#retry-map').onclick = () => { tileErrors = 0; $('#map-error').hidden = true;
 $('#phone-chip').onclick = (event) => { event.stopPropagation(); if ($('#phone-popover').hidden) openPhonePopover(); else closePhonePopover(); };
 document.addEventListener('pointerdown', (event) => { if (!$('#phone-popover').hidden && !event.target.closest('#phone-popover, #phone-chip')) closePhonePopover(); });
 $('#help-button').onclick = openSetup;
-$('#settings-button').onclick = () => { replacingKey = false; $('#geoapify-key').value = ''; $('#provider-url').value = state.preferences.geocoderUrl || 'https://photon.komoot.io/api/'; renderRuntime(); applyTheme(); paintIcons(true); $('#settings-dialog').showModal(); };
+$('#settings-button').onclick = () => { replacingKey = false; $('#geoapify-key').value = ''; $('#provider-url').value = state.preferences.geocoderUrl || 'https://photon.komoot.io/api/'; $('#tailscale-address').value = state.preferences.tailscale?.host || ''; renderRuntime(); applyTheme(); paintIcons(true); $('#settings-dialog').showModal(); };
 document.querySelectorAll('[data-drift-choice]').forEach(button => { button.onclick = () => runOperation(() => api.updatePreferences({ drift: button.dataset.driftChoice })); });
 document.querySelectorAll('[data-notify]').forEach(input => { input.onchange = () => runOperation(() => api.updatePreferences({ notifications: { [input.dataset.notify]: input.checked } })); });
 document.querySelectorAll('[data-theme-choice]').forEach(button => { button.onclick = () => runOperation(() => api.updatePreferences({ theme: button.dataset.themeChoice })); });
@@ -1171,6 +1176,12 @@ $('#toast-close').onclick = () => { $('#toast').hidden = true; clearTimeout(toas
 $('#install-runtime').onclick = () => runOperation(() => api.installRuntime(), 'Device tools checked.');
 $('#guardrails-preference').onchange = () => runOperation(() => api.updatePreferences({ travelGuardrails: $('#guardrails-preference').checked }));
 $('#restore-preference').onchange = () => runOperation(() => api.updatePreferences({ restoreOnQuit: $('#restore-preference').checked }));
+const saveTailscale = async (address, message) => {
+  const result = await runOperation(() => api.setTailscaleAddress(address), message);
+  if (result) $('#tailscale-address').value = result.preferences.tailscale?.host || '';
+};
+$('#tailscale-form').onsubmit = event => { event.preventDefault(); const address = $('#tailscale-address').value.trim(); if (address) saveTailscale(address, 'Address saved. With USB connected, choose Switch to Wi-Fi to finish.'); else $('#tailscale-address').focus(); };
+$('#tailscale-clear').onclick = () => saveTailscale(null, 'Tailscale address cleared.');
 $('#provider-form').onsubmit = (event) => { event.preventDefault(); const url = $('#provider-url').value.trim(); try { if (new URL(url).protocol !== 'https:') throw new Error(); } catch { notify('Use a valid HTTPS URL for your search provider.', true); return; } runOperation(() => api.updatePreferences({ geocoderUrl: url }), 'Search endpoint saved.'); };
 $('#reset-provider').onclick = () => { $('#provider-url').value = 'https://photon.komoot.io/api/'; runOperation(() => api.updatePreferences({ geocoderUrl: 'https://photon.komoot.io/api/' }), 'Default search endpoint restored.'); };
 $('#geoapify-form').onsubmit = async (event) => {

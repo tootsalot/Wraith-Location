@@ -46,9 +46,10 @@ const smoke = spawnSync(executable, [], { encoding: 'utf8', timeout: 30000,
 if (smoke.error || smoke.status !== 0) throw new Error(`Bundled sidecar smoke test failed: ${smoke.error || smoke.stderr}`);
 const status = smoke.stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((item) => item.id === 1);
 if (!status?.ok || !status.result?.available) throw new Error(`Bundled sidecar returned invalid status: ${smoke.stdout}`);
+if (!status.result.tailscale) console.warn('Warning: this build cannot use iPhone over Tailscale. USB and Wi-Fi are unaffected. Python 3.13 may fix it.');
 const lock = spawnSync(python, ['-m', 'pip', 'freeze'], { encoding: 'utf8' });
 writeFileSync(path.join(dist, 'build-dependencies.txt'), lock.stdout);
 const bridgeSha256 = createHash('sha256').update(readFileSync(path.join(root, 'sidecar', 'ios_bridge.py'))).digest('hex');
 writeFileSync(path.join(dist, 'build-info.json'), JSON.stringify({ target, pymobiledevice3: '11.12.4',
-  builtAt: new Date().toISOString(), protocolVersion: 2, bridgeSha256 }, null, 2));
+  builtAt: new Date().toISOString(), protocolVersion: 3, tailscale: status.result.tailscale === true, bridgeSha256 }, null, 2));
 console.log(`Built and verified iPhone sidecar: ${executable}`);

@@ -19,6 +19,7 @@ export const defaults = () => ({
     gateMinutes: 45,
     travelGuardrails: true,
     dismissedWifiPrompts: [],
+    tailscale: null,
   }
 });
 

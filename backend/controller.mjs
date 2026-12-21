@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { place, text, geocoderUrl } from './validation.mjs';
+import { tailscaleAddress } from './network.mjs';
 import { Router, measurePath, pointAlong, normalizeRoute } from './routing.mjs';
 import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS } from './motion.mjs';
 import { parseGpx, toGpx } from './gpx.mjs';
@@ -37,6 +38,7 @@ export class Controller extends EventEmitter {
     const saved = await this.store.load();
     Object.assign(this.state, saved, { warning: this.store.warning });
     for (const adapter of Object.values(this.adapters)) adapter.connection = this.state.preferences.connection === 'wifi' ? 'wifi' : 'usb';
+    try { this.useTailscale(this.state.preferences.tailscale); } catch { this.useTailscale(null); }
     if (this.state.session) {
       this.state.session.status = 'unknown';
       this.state.session.id ||= randomUUID();
@@ -202,6 +204,28 @@ export class Controller extends EventEmitter {
       for (const adapter of Object.values(this.adapters)) adapter.connection = connection;
       this.state.devices = [];
       await this.scan();
+    });
+  }
+  useTailscale(value) {
+    const next = value ? { host: tailscaleAddress(value.host), serial: text(value.serial, '', 80), name: text(value.name, 'iPhone', 120), osVersion: text(value.osVersion, '', 40) } : null;
+    if (next && !/^[A-Za-z0-9-]{8,80}$/.test(next.serial)) throw new Error('Connect the iPhone by USB first, so Wraith knows which phone this address belongs to.');
+    this.state.preferences.tailscale = next;
+    if (this.adapters.ios) this.adapters.ios.tailscale = next;
+  }
+  // Saving an address contacts nothing. Switch to Wi-Fi over USB does the pairing.
+  async setTailscaleAddress(value) {
+    const host = value == null || value === '' ? null : tailscaleAddress(value);
+    return this.exclusive(async () => {
+      const session = this.state.session, previous = this.state.preferences.tailscale;
+      if (session?.platform === 'ios' && session.connection === 'wifi') throw new Error('Restore the current phone location before changing the Tailscale address.');
+      let next = null;
+      if (host) {
+        const phones = this.state.devices.filter(device => device.platform === 'ios' && device.connection === 'usb' && device.state === 'ready');
+        if (phones.length > 1) throw new Error('Connect only the iPhone this address belongs to.');
+        next = { ...(phones[0] || previous || {}), host };
+      }
+      this.useTailscale(next);
+      try { await this.persist(); } catch (error) { this.useTailscale(previous); throw error; }
     });
   }
   async switchToWifi(id) {

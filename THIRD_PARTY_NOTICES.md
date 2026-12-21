@@ -1,6 +1,7 @@
 # Third-party components
 
 Wraith includes code from Ghost (https://github.com/Blueturboguy07/ghost-location), copyright its contributors, GPL-3.0-or-later; modified by Tootsalot, October 2026.
+iPhone over Tailscale is adapted from a pull request to Ghost by rustybubble (https://github.com/Blueturboguy07/ghost-location/pull/5), GPL-3.0-or-later; modified December 2026.
 
 The application code is offered under GPL-3.0-or-later. See LICENSE.
 Dependencies retain their own copyright and license terms. No code from iDescriptor,
@@ -9,6 +10,7 @@ GeoPort, or LocationSimulator is copied into this application.
 | Component | Version | Role | License / source |
 | --- | --- | --- | --- |
 | pymobiledevice3 | 11.12.4 | iPhone USB discovery, developer services, location simulation | GPL-3.0-or-later; https://github.com/doronz88/pymobiledevice3 |
+| sslpsk-pmd3 | 1.2.2 | Encryption for the iPhone over Tailscale tunnel | Apache-2.0; https://github.com/doronz88/sslpsk-pmd3 |
 | Appium Settings | 8.0.9 | Android mock-location helper APK | Apache-2.0; https://github.com/appium/io.appium.settings |
 | Android Platform Tools / ADB | See resources/adb/*/provenance.json | Android USB transport | Bundled NOTICE files; https://developer.android.com/tools/releases/platform-tools |
 | Electron | 44.3.0 | Desktop runtime | MIT and Chromium third-party notices; https://github.com/electron/electron |

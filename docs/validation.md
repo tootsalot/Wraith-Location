@@ -3,7 +3,20 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.5.0 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 198 unit tests pass, including 35 iPhone helper tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes: route plan/start/pause/resume, Wi-Fi prompt and handoff, live-update stability. |
+| iPhone helper | Rebuilt for protocol 3 with sslpsk-pmd3 1.2.2; its own Tailscale encryption check passes on win32-x64. |
+| Refused input | Addresses outside Tailscale's ranges, such as 192.168.1.20, are refused (covered by unit tests). |
+| Real phone | iPhone over Tailscale user-observed working with the phone on Wi-Fi, in a development build (December 2026); the helper was connected to the phone's Tailscale address. It couldn't connect on cellular alone. |
+| Release check | `scripts/release-notes.mjs --tag v0.5.0` matches package.json and CHANGELOG.md. |
+
 ## 0.4.0 (Windows x64)
+
+Tagged but never published as a download: the Apple chip Mac build couldn't get a machine on GitHub.
 
 | Check | Result |
 | --- | --- |

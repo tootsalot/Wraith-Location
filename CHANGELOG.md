@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Add **iPhone over Tailscale** in Settings, an experimental option for Wi-Fi that keeps devices apart, such as apartment or campus networks. Save your iPhone's Tailscale address, connect by USB once and choose **Switch to Wi-Fi**; Wraith then tries Tailscale first and ordinary Wi-Fi second. **The iPhone must be on Wi-Fi: cellular alone doesn't work.** Nothing changes unless you save an address. Tested on a real iPhone from Windows; not yet tested from Mac or Linux, or with the iPhone on a different Wi-Fi network from the computer. Based on [rustybubble's pull request to Ghost](https://github.com/Blueturboguy07/ghost-location/pull/5).
+- Leave out the installer for Macs with an Apple chip for now, because GitHub has had no free machine to build it. [Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2) is the latest version for those Macs.
+- Include everything in 0.4.0 below: **Fly**, **Keep travel believable** and **Follow phone location**. That version was tagged but never published as a download.
+
 ## 0.4.0
 
 - Add **Fly** to route planning. Each leg between stops is one flight along the shortest path over the globe, planned on your computer with no online request. With **Realistic motion** on, every flight waits at the gate for at least your **Gate wait** (45 minutes by default) plus a random extra of up to 40%, taxis, holds short for a random 30 seconds to 2 minutes, takes off, climbs, cruises near your **Cruise speed** (520 mph by default), descends, lands and taxis in, and the playback bar shows the current phase. Stops must be at least 20 km apart. Not yet tested on a real phone.

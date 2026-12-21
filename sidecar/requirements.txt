@@ -1,2 +1,6 @@
 # Runtime license: GPL-3.0-or-later. Tested against this exact API version.
 pymobiledevice3==11.12.4
+# Pinned because PairingSession in ios_bridge.py corrects how the line above calls it.
+srptools==2.0.0
+# Encrypts the iPhone over Tailscale tunnel before Python 3.13. On Windows, 1.0.3 can't load, so an older environment must upgrade.
+sslpsk-pmd3==1.2.2; python_version < "3.13"

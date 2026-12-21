@@ -6,25 +6,27 @@ with iPhone and Android, over a USB cable or Wi-Fi, on Windows, macOS and Linux.
 
 ![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 32 mph in a 30 zone](docs/images/wraith-route-dark.png)
 
-**[Download Wraith 0.4.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
+**[Download Wraith 0.5.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
 
 Wraith is free software under the GNU GPL v3 or later.
 
 ## Install
 
-**Windows 10 or 11 (64-bit):** download `Wraith-0.4.0-win-x64.exe` from the
+**Windows 10 or 11 (64-bit):** download `Wraith-0.5.0-win-x64.exe` from the
 [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest) and run it. The
 installer isn't code-signed yet, so Windows SmartScreen may warn you; choose
 **More info → Run anyway** if you trust the download. Each release lists a SHA-256
 checksum you can compare against.
 
-**macOS:** download `Wraith-0.4.0-mac-arm64.dmg` for a Mac with an Apple chip, or
-`Wraith-0.4.0-mac-x64.dmg` for an Intel Mac. It isn't signed or notarized; if macOS
-blocks it, use **System Settings → Privacy & Security → Open Anyway**.
+**macOS:** download `Wraith-0.5.0-mac-x64.dmg` for an Intel Mac. 0.5.0 has no installer for
+Macs with an Apple chip yet; use `Wraith-0.3.2-mac-arm64.dmg` from
+[Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2) for now.
+Neither is signed or notarized; if macOS blocks it, use **System Settings → Privacy &
+Security → Open Anyway**.
 
-**Linux (64-bit):** install `Wraith-0.4.0-linux-amd64.deb` on Ubuntu or Debian, or run
-`Wraith-0.4.0-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
+**Linux (64-bit):** install `Wraith-0.5.0-linux-amd64.deb` on Ubuntu or Debian, or run
+`Wraith-0.5.0-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
 for details.
 
 Mac and Linux builds are new in 0.3.0 and untested on real phones. Please
@@ -136,7 +138,9 @@ route.
 
 After a working USB session, Wraith offers to switch the phone to Wi-Fi. The current
 place carries over and a running route continues. Android 11 and later can also
-pair without a cable. See the [Wi-Fi guide](SETUP.md#connect-over-the-same-wi-fi-network-017).
+pair without a cable. If your Wi-Fi keeps devices apart, an iPhone can connect through
+[Tailscale](SETUP.md#iphone-over-tailscale-experimental) instead (experimental). The iPhone still has to be on
+Wi-Fi; cellular alone doesn't work. See the [Wi-Fi guide](SETUP.md#connect-over-the-same-wi-fi-network-017).
 
 ### Notifications
 
@@ -204,6 +208,9 @@ It contacts these services only:
 | Geoapify, only if you add a key | When you submit a search, or set or save a dropped pin | Your search text or the pin's coordinates, with your key |
 | Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route** for a drive, bike ride or walk, and for each walk in wander mode | Stop coordinates, then the planned path for road data |
 
+If you save an iPhone's Tailscale address, Wraith connects straight to that address on
+your own tailnet. Tailscale is a separate app with its own account and privacy policy.
+
 Planning a flight, playing a route, saved routes and GPX files make no online requests. The public
 Photon, Valhalla and OSRM services are free for reasonable use, with no uptime
 guarantee; you can point search at another Photon server in Settings. Geoapify is
@@ -245,8 +252,8 @@ the interface in a browser, without phone control.
 The packaging check refuses to build an app with missing or mismatched phone
 runtimes. Installers are unsigned; a trusted macOS launch and a recognised Windows
 publisher need signing credentials. The GitHub Actions workflow in
-`.github/workflows/build.yml` builds unsigned installers for all four targets as
-workflow artifacts.
+`.github/workflows/build.yml` builds unsigned installers for Windows, Intel Mac and
+Linux as workflow artifacts. The Apple chip Mac build is commented out there for now.
 
 To release, set the version in `package.json`, rename CHANGELOG.md's "Unreleased"
 heading to that version, then push a matching tag (for example `v0.3.0`).

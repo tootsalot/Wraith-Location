@@ -415,3 +415,36 @@ test('Wi-Fi handoff preflight bypasses the USB cache and requires the same ready
     assert.equal(h.adapter.connection, 'usb'); h.child.kill();
   }
 });
+
+const tailscale = {host: '100.64.0.2', serial: device.serial, name: 'Test phone', osVersion: '27.0'};
+const sent = {host: '100.64.0.2', udid: device.serial, name: 'Test phone', osVersion: '27.0'};
+test('a saved Tailscale address goes only with Wi-Fi requests and setup for its own iPhone', async () => {
+  const h = harness(); h.adapter.tailscale = tailscale;
+  assert.equal(h.adapter.deviceParams(device).tailscale, undefined);
+  h.adapter.connection = 'wifi';
+  assert.deepEqual(h.adapter.deviceParams({...device, connection: 'wifi'}).tailscale, sent);
+  const other = {...device, id: 'ios:00008030-0000000000000002', serial: '00008030-0000000000000002', connection: 'wifi'};
+  assert.equal(h.adapter.deviceParams(other).tailscale, undefined);
+  const listing = h.adapter.list(); await new Promise(setImmediate);
+  assert.deepEqual(h.requests[0].params, {connection: 'wifi', tailscale: sent});
+  h.reply(h.requests[0], []); await listing; h.child.kill();
+});
+
+test('a failed Tailscale switch explains itself and keeps the helper and its live USB location', async () => {
+  for (const [enabled, found, message] of [
+    [{enabled: true, tailscale: {paired: true}}, [{...device, connection: 'wifi', state: 'offline', detail: 'Tailscale is not connected on this computer.'}], /not connected on this computer/],
+    [{enabled: true, tailscale: {paired: false, error: 'Unlock the iPhone.'}}, [], /could not be set up for Tailscale: Unlock/],
+    [{enabled: true}, [], /helper is older than Wraith/],
+  ]) {
+    const ended = []; const h = harness(event => ended.push(event)); h.adapter.tailscale = tailscale;
+    const setting = h.adapter.set(device, {latitude: 1, longitude: 2}); await new Promise(setImmediate);
+    h.reply(h.requests[0], {applied: true}); await setting;
+    const outcome = assert.rejects(h.adapter.prepareWifi({...device, state: 'ready'}), message);
+    await new Promise(setImmediate);
+    assert.deepEqual(h.requests[1].params.tailscale, sent);
+    h.reply(h.requests[1], enabled); await new Promise(setImmediate);
+    h.reply(h.requests[2], found); await outcome;
+    assert.equal(h.adapter.activeDeviceId, device.id); assert.deepEqual(ended, []);
+    h.child.kill();
+  }
+});

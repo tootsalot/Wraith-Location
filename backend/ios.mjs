@@ -25,6 +25,8 @@ export class IosAdapter {
     this.closed = false;
     this.queue = Promise.resolve();
     this.stderr = '';
+    // { host, serial, name, osVersion } for the one iPhone with a saved Tailscale address.
+    this.tailscale = null;
   }
 
   runtime() {
@@ -163,7 +165,12 @@ export class IosAdapter {
     if (!device || device.platform !== 'ios' || device.connection !== (this.connection || 'usb') ||
         typeof device.serial !== 'string' || !/^[A-Za-z0-9-]{8,80}$/.test(device.serial) ||
         device.id !== `ios:${device.serial}`) throw new Error('Select an iPhone on the current USB or Wi-Fi connection.');
-    return { udid: device.serial, ...(device.connection === 'wifi' ? {connection: 'wifi'} : {}) };
+    return { udid: device.serial, ...(device.connection === 'wifi' ? {connection: 'wifi', ...this.tailscaleParams(device.serial)} : {}) };
+  }
+  tailscaleParams(serial = this.tailscale?.serial) {
+    if (!this.tailscale || this.tailscale.serial !== serial) return {};
+    const { host, name, osVersion } = this.tailscale;
+    return { tailscale: { host, udid: serial, name, osVersion } };
   }
 
   async status() {
@@ -177,19 +184,27 @@ export class IosAdapter {
       // this selected phone's presence than another independent lockdown probe.
       return [{ ...this.cachedDevice, state: 'ready', detail: `${this.cachedDevice.connection === 'wifi' ? 'Wi-Fi' : 'USB'} connection confirmed by location command acknowledgements.` }];
     }
-    const devices = await this.request('discover', {connection: this.connection || 'usb'});
+    const devices = await this.request('discover', {connection: this.connection || 'usb', ...(this.connection === 'wifi' ? this.tailscaleParams() : {})});
     return devices.filter((device) => device.platform === 'ios' && device.connection === (this.connection || 'usb'));
   }
   async prepareWifi(device) {
-    await this.enableWifi(device);
-    const devices = await this.request('discover', {connection: 'wifi'}, 15000);
-    const wireless = devices.find(item => item.id === device.id && item.connection === 'wifi' && item.state === 'ready');
+    const tailscale = this.tailscaleParams(device.serial);
+    const enabled = await this.enableWifi(device);
+    // A timeout here would end the helper and the live USB location with it, so allow
+    // more than the helper's own limits for the Tailscale and local searches together.
+    const devices = await this.request('discover', {connection: 'wifi', ...tailscale}, tailscale.tailscale ? 30000 : 15000);
+    const found = devices.find(item => item.id === device.id && item.connection === 'wifi');
+    const wireless = found?.state === 'ready' ? found : null;
+    if (!wireless && tailscale.tailscale) {
+      if (!enabled?.tailscale) throw new Error('This iPhone helper is older than Wraith and cannot use Tailscale. Run npm run runtime:ios, then restart Wraith.');
+      throw new Error(enabled.tailscale.error ? `Your iPhone could not be set up for Tailscale: ${enabled.tailscale.error}` : found?.detail || 'Your iPhone is not reachable through Tailscale yet.');
+    }
     if (!wireless) throw new Error('Your iPhone is not reachable on Wi-Fi yet. Keep it unlocked on the same network, then try again.');
     return wireless;
   }
   async enableWifi(device) {
     if (device.connection !== 'usb') throw new Error('Connect this iPhone by USB to enable Wi-Fi.');
-    return this.request('enable-wifi', this.deviceParams(device), 60_000);
+    return this.request('enable-wifi', { ...this.deviceParams(device), ...this.tailscaleParams(device.serial) }, 60_000);
   }
   async prepare(device) { return this.request('prepare', this.deviceParams(device), 180000); }
   async set(device, point) { return this.sendTarget('set', device, point); }
@@ -203,7 +218,7 @@ export class IosAdapter {
       acknowledged: false, refreshCount: 0 };
     this.target = target;
     try {
-      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, reconnecting ? 20000 : 60000);
+      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, reconnecting ? (params.tailscale ? 45000 : 20000) : 60000);
       if (result?.applied !== true) throw new Error('The iPhone did not acknowledge the location update.');
       if (target.endError) throw new Error(target.endError);
       if (this.target === target && !this.disposing) {
