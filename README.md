@@ -6,27 +6,27 @@ with iPhone and Android, over a USB cable or Wi-Fi, on Windows, macOS and Linux.
 
 ![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 32 mph in a 30 zone](docs/images/wraith-route-dark.png)
 
-**[Download Wraith 0.5.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
+**[Download Wraith 0.5.1](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
 
 Wraith is free software under the GNU GPL v3 or later.
 
 ## Install
 
-**Windows 10 or 11 (64-bit):** download `Wraith-0.5.0-win-x64.exe` from the
+**Windows 10 or 11 (64-bit):** download `Wraith-0.5.1-win-x64.exe` from the
 [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest) and run it. The
 installer isn't code-signed yet, so Windows SmartScreen may warn you; choose
 **More info → Run anyway** if you trust the download. Each release lists a SHA-256
 checksum you can compare against.
 
-**macOS:** download `Wraith-0.5.0-mac-x64.dmg` for an Intel Mac. 0.5.0 has no installer for
+**macOS:** download `Wraith-0.5.1-mac-x64.dmg` for an Intel Mac. 0.5.1 has no installer for
 Macs with an Apple chip yet; use `Wraith-0.3.2-mac-arm64.dmg` from
 [Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2) for now.
 Neither is signed or notarized; if macOS blocks it, use **System Settings → Privacy &
 Security → Open Anyway**.
 
-**Linux (64-bit):** install `Wraith-0.5.0-linux-amd64.deb` on Ubuntu or Debian, or run
-`Wraith-0.5.0-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
+**Linux (64-bit):** install `Wraith-0.5.1-linux-amd64.deb` on Ubuntu or Debian, or run
+`Wraith-0.5.1-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
 for details.
 
 Mac and Linux builds are new in 0.3.0 and untested on real phones. Please
@@ -56,7 +56,7 @@ drifts the same way after you arrive.
 Choose **Route** and a travel mode: **Drive**, **Bike**, **Walk** or **Fly**. Click the map to add
 stops in order (up to 12), or add search results and typed coordinates with **Add
 selected pin**. Drag stops in the list or on the map to change them, then press
-**Plan route** to see the path, distance and estimated time. **Start route** moves the
+**Plan route** to see the path, distance and estimated time, including waits. **Start route** moves the
 phone to the first stop and sends a new position every second.
 
 With **Realistic motion** on, Wraith moves like a person would:
@@ -75,9 +75,12 @@ sent online. With **Realistic motion** on, every flight:
 
 - Waits at the gate for at least your **Gate wait** (45 minutes by default) plus a
   random extra of up to 40%, taxis at about
-  18 mph and holds short of the runway for 30 seconds to 2 minutes.
+  18 mph and waits in line for takeoff for 10 to 20 minutes.
 - Takes off, climbs, cruises near your **Cruise speed** (520 mph by default),
-  descends, lands and taxis in.
+  descends, lands, waits 2 to 8 minutes for a free gate and taxis in.
+- Takes about as long after the gate wait as an airline schedule says, usually within
+  10 minutes. Wind isn't included, so real flights east are often shorter and flights
+  west longer.
 
 Stops must be at least 20 km apart. Put each stop on the airport itself (search for
 it, then **Add selected pin**), since apps that guess you are flying may look for
@@ -136,7 +139,8 @@ route.
 
 ### Wi-Fi
 
-After a working USB session, Wraith offers to switch the phone to Wi-Fi. The current
+After a working USB session, Wraith offers to switch the phone to Wi-Fi, and you can
+switch back to USB whenever the cable is connected. Neither needs a restore: the current
 place carries over and a running route continues. Android 11 and later can also
 pair without a cable. If your Wi-Fi keeps devices apart, an iPhone can connect through
 [Tailscale](SETUP.md#iphone-over-tailscale-experimental) instead (experimental). The iPhone still has to be on

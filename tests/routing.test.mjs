@@ -287,6 +287,9 @@ test('a flight route starts at the gate and reports its flight phase', async t =
   assert.match(f.c.state.route.message, /gate wait/);
   for (let second = 1; second <= 5; second++) { f.advance(1000); await f.c.tickRoute(); }
   assert.equal(f.c.state.route.flightPhase, 'boarding');
+  // Default 45 minute gate wait plus up to 40%, less the seconds already waited.
+  assert.ok(f.c.state.route.waitSeconds > 44 * 60 && f.c.state.route.waitSeconds < 63 * 60);
+  assert.ok(f.c.state.route.remainingSeconds > f.c.state.route.waitSeconds);
   assert.equal(f.c.state.route.speedMph, 0);
   assert.ok(f.c.state.route.traveledMeters < 1);
 });

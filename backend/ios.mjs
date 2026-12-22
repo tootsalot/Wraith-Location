@@ -29,6 +29,14 @@ export class IosAdapter {
     this.tailscale = null;
   }
 
+  // A second helper for the same phone on another connection. It must be its own process:
+  // the pinned library keeps one tunnel per process.
+  successor(connection) {
+    const next = new IosAdapter(this);
+    next.connection = connection; next.tailscale = this.tailscale;
+    return next;
+  }
+
   runtime() {
     const executable = process.platform === 'win32' ? 'wraith-ios.exe' : 'wraith-ios';
     const bundled = path.join(this.resourcesPath, 'ios', `${process.platform}-${process.arch}`, 'wraith-ios', executable);

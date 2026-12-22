@@ -53,6 +53,13 @@ export class AndroidAdapter {
     this.healthFailures = new Map();
   }
 
+  // The helper on the phone keeps the location, so this only needs its own bookkeeping.
+  successor(connection) {
+    const next = new AndroidAdapter(this);
+    next.connection = connection;
+    return next;
+  }
+
   resourceRoots() {
     return [...new Set([this.resourcesPath, this.resourcesPath && path.join(this.resourcesPath, 'resources'), path.join(this.rootPath, 'resources')].filter(Boolean))];
   }

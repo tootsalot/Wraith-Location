@@ -8,11 +8,11 @@ Download the installer for your computer from the [latest release](https://githu
 
 | Your computer | Installer |
 | --- | --- |
-| Mac with an Apple chip (M1 or newer) | `Wraith-0.3.2-mac-arm64.dmg` from [Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2); 0.5.0 has no installer for these Macs yet |
-| Mac with an Intel processor | `Wraith-0.5.0-mac-x64.dmg` |
-| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.5.0-win-x64.exe` |
-| Ubuntu or Debian, 64-bit | `Wraith-0.5.0-linux-amd64.deb` |
-| Other Linux, 64-bit | `Wraith-0.5.0-linux-x86_64.AppImage` |
+| Mac with an Apple chip (M1 or newer) | `Wraith-0.3.2-mac-arm64.dmg` from [Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2); 0.5.1 has no installer for these Macs yet |
+| Mac with an Intel processor | `Wraith-0.5.1-mac-x64.dmg` |
+| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.5.1-win-x64.exe` |
+| Ubuntu or Debian, 64-bit | `Wraith-0.5.1-linux-amd64.deb` |
+| Other Linux, 64-bit | `Wraith-0.5.1-linux-x86_64.AppImage` |
 
 On Mac, **Apple menu → About This Mac** identifies the chip. On Windows, look at **Settings → System → About → System type**. Windows ARM and ARM Linux are not release targets. Native builds are checked on macOS 15, Windows Server 2025 and Ubuntu 24.04; other OS versions have not been rehearsed.
 
@@ -133,7 +133,11 @@ For help, [open an issue](https://github.com/tootsalot/Wraith-Location/issues) w
 
 After a phone is working over USB, Wraith offers **Switch to Wi-Fi** if your computer has an active Wi-Fi connection. Choose **Stay on USB** to dismiss the offer for that phone. You can always open **Connection: USB · Change** below the Phone card and click **Switch to Wi-Fi**.
 
-Keep both devices on the same network and leave USB connected until Wraith confirms the switch. Wraith checks the same phone over Wi-Fi, carries over the current location, and resumes a running route from its held point. A brief interruption can occur while reopening the iPhone transport. If the Wi-Fi session fails, Wraith tries USB recovery; if both connections fail it keeps the session unresolved so you can Retry or Restore. Returning from Wi-Fi to USB still requires Restore first.
+Keep both devices on the same network and leave USB connected until Wraith confirms the switch. Wraith checks the same phone over Wi-Fi, carries over the current location, and resumes a running route from its held point. The new connection takes over the location before the old one closes, so you don't need to restore first. If the new connection fails, the old one keeps holding the location.
+
+To go back, connect the cable, unlock the phone, open **Connection: Wi-Fi. Change** and choose **Switch to USB**. If the connection has already dropped, choose the other one in the same panel: Wraith looks for the phone there and resumes the location. After restarting Wraith, it waits for you to choose Retry or Restore.
+
+This overlap **hasn't been tested on a real phone yet**. An iPhone may still show its real location for up to about a second as the old connection closes.
 
 ### iPhone on Mac or Windows
 
@@ -177,6 +181,6 @@ If the connection drops, check Wireless debugging and reconnect with its current
 
 Allow Wraith and its bundled device tools through local-network/firewall prompts. Guest networks, client isolation and VPNs can block local discovery. Use the same ordinary Wi-Fi network for both devices. To remove trust later, forget the computer in Android's Wireless debugging settings, or disable Wi-Fi visibility in Finder/Apple Devices for iPhone.
 
-Routes still request updates every second at 45 mph; slow or lost connections pause the route instead of jumping ahead. Fixed iPhone locations keep the one-second acknowledged refresh loop; Android's helper refreshes a fixed location every two seconds. Restore before disconnecting. Wi-Fi loss, sleep or a closed app cannot guarantee immediate restoration; reconnect the phone and use Restore, or restart it.
+Routes still request updates every second at 45 mph; slow or lost connections pause the route instead of jumping ahead. Fixed iPhone locations keep the one-second acknowledged refresh loop; Android's helper refreshes a fixed location every two seconds. Before turning off Wi-Fi, switch to USB or restore. Wi-Fi loss, sleep or a closed app cannot guarantee immediate restoration; reconnect the phone and use Restore, or restart it.
 
 Wi-Fi has automated adapter, transport-selection, pairing, identity, refresh and UI coverage. It has **not yet been verified end to end on physical phones on either host OS**. The working Mac → iPhone USB result does not establish Wi-Fi compatibility on a specific phone/network.

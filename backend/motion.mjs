@@ -247,16 +247,24 @@ export class Motion {
       distance: this.distance,
       speedMps: this.speed,
       waiting: this.dwell > 0,
+      waitSeconds: this.dwell,
       limitMps: zone?.limitMps ?? null,
       posted: Boolean(zone?.posted),
       point: jitter && !this.done ? offsetPoint(exact, this.east, this.north) : exact,
     };
   }
+  // The part of remainingSeconds spent standing still at lights and crossings.
+  remainingWaitSeconds() {
+    if (!this.realistic) return 0;
+    let seconds = this.dwell;
+    for (let i = this.stopIndex; i < this.stops.length; i++) if (this.stops[i].at >= this.distance) seconds += this.stops[i].dwell;
+    return seconds;
+  }
   remainingSeconds() {
     const d = this.distance, total = this.path.distanceMeters;
     if (!this.realistic) return (total - d) / this.topSpeedMps;
     const { accel, decel } = this.spec, recovery = 1 / accel + 1 / decel;
-    let seconds = this.dwell;
+    let seconds = this.remainingWaitSeconds();
     for (const zone of this.zones) {
       const length = Math.min(zone.to, total) - Math.max(zone.from, d);
       if (length > 0) seconds += length / this.cruiseFor(zone, 1);
@@ -268,26 +276,32 @@ export class Motion {
     }
     for (let i = this.stopIndex; i < this.stops.length; i++) {
       const stop = this.stops[i]; if (stop.at < d) continue;
-      seconds += stop.dwell + this.cruiseFor(this.findZone(stop.at), 1) / 2 * recovery;
+      seconds += this.cruiseFor(this.findZone(stop.at), 1) / 2 * recovery;
     }
     return seconds;
   }
 }
 
 // Flight model. Each leg between stops is one flight: wait at the gate, taxi out, hold
-// short, take off, climb, cruise, descend, land and taxi in. Speeds are ground speeds.
+// short, take off, climb, cruise, descend, land, wait for a free gate and taxi in. Speeds are
+// ground speeds. Ground waits follow the BTS averages for large US airports, about 18
+// minutes to taxi out and 8 to taxi in, and the slow stretches after takeoff and before landing are sized so the time
+// after the gate wait lands near airline schedules from 240 to 2,300 miles.
 // With guardrails on, the gate wait is at least guardedMin: apps may look for a long airport stay.
 export const FLIGHT_GATE_MINUTES = Object.freeze({ min: 15, max: 90, defaultMinutes: 45, guardedMin: 30 });
-export const FLIGHT_HOLD_SECONDS = [30, 120];
+export const FLIGHT_HOLD_SECONDS = [600, 1200];
+export const FLIGHT_ARRIVAL_HOLD_SECONDS = [120, 480];
 export const FLIGHT_GATE_EXTRA = 0.4;
 export const MIN_FLIGHT_METERS = 20000;
 const TAXI_METERS = 1500, TAXI_MPS = 8, TAXI_ACCEL = 0.8, TAXI_DECEL = 1;
-const ROLL_ACCEL = 2.2, ROTATE_MPS = 75, CLIMB_MPS = 130, CLIMB_ACCEL = 0.6, CRUISE_ACCEL = 0.2;
+const ROLL_ACCEL = 2.2, ROTATE_MPS = 75, CLIMB_MPS = 130, CLIMB_ACCEL = 0.6, CRUISE_ACCEL = 0.12;
 const APPROACH_MPS = 72, DESCENT_DECEL = 0.15, ROLLOUT_METERS = 1300, BRAKE_DECEL = 2;
+// Aircraft stay near 250 knots low down, then slow again while lining up with the runway.
+const CLIMB_OUT_METERS = 35000, APPROACH_METERS = 90000, FINAL_METERS = 45000, FINAL_MPS = 95;
 const FLIGHT_STEP = 0.25, TABLE_STEP = 1;
 
 export const FLIGHT_PHASES = Object.freeze({
-  boarding: 'At the gate', taxiing: 'Taxiing', holding: 'Waiting for takeoff', takeoff: 'Taking off',
+  boarding: 'At the gate', taxiing: 'Taxiing', holding: 'Waiting for takeoff', parking: 'Waiting for a gate', takeoff: 'Taking off',
   climbing: 'Climbing', cruising: 'Cruising', descending: 'Descending', landing: 'Landing', arrived: 'Arrived',
 });
 
@@ -311,16 +325,22 @@ export class FlightMotion {
     this.legs = indices.slice(1).map((end, i) => {
       const from = path.cumulative[indices[i]], to = path.cumulative[end], length = to - from;
       const taxi = Math.min(TAXI_METERS, length * 0.04), rollout = Math.min(ROLLOUT_METERS, length * 0.04);
-      return { from, to, taxiOut: from + taxi, touchdown: to - taxi - rollout, taxiIn: to - taxi };
+      const taxiOut = from + taxi, touchdown = to - taxi - rollout;
+      return {
+        from, to, taxiOut, touchdown, taxiIn: to - taxi, gateHold: to - taxi / 2,
+        climbOut: taxiOut + Math.min(CLIMB_OUT_METERS, length * 0.15),
+        approach: touchdown - Math.min(APPROACH_METERS, length * 0.35), final: touchdown - Math.min(FINAL_METERS, length * 0.2),
+      };
     });
     this.legs.at(-1).to = total;
-    // Gate waits at the start of every flight and a short hold before each takeoff.
+    // Gate waits at the start of every flight, a hold before takeoff and one for a free gate.
     this.stops = this.quiet ? [] : this.legs.flatMap(leg => [
       // Boarding never runs to the minute: each flight waits the chosen time plus up to 40% more.
       { at: leg.from, dwell: this.gateSeconds * this.between(1, 1 + FLIGHT_GATE_EXTRA), kind: 'boarding' },
       { at: leg.taxiOut, dwell: this.between(...FLIGHT_HOLD_SECONDS), kind: 'holding' },
+      { at: leg.gateHold, dwell: this.between(...FLIGHT_ARRIVAL_HOLD_SECONDS), kind: 'parking' },
     ]);
-    this.holds = this.legs.map(leg => leg.taxiOut);
+    this.holds = this.legs.flatMap(leg => [leg.taxiOut, leg.gateHold]);
     this.legIndex = 0; this.stopIndex = 0; this.holdIndex = 0;
     if (!this.quiet) this.buildTable();
   }
@@ -365,10 +385,11 @@ export class FlightMotion {
     const limit = (gap, v, decel) => Math.sqrt(v * v + 2 * decel * Math.max(0, gap));
     let allowed = limit(leg.to - d + 0.5, 0, TAXI_DECEL);
     if (d < leg.taxiIn) allowed = Math.min(allowed, limit(leg.taxiIn - d, TAXI_MPS, BRAKE_DECEL));
-    if (d < leg.touchdown) allowed = Math.min(allowed, limit(leg.touchdown - d, APPROACH_MPS, DESCENT_DECEL));
+    if (d < leg.touchdown) allowed = Math.min(allowed, limit(leg.touchdown - d, APPROACH_MPS, DESCENT_DECEL), limit(leg.final - d, FINAL_MPS, DESCENT_DECEL), limit(leg.approach - d, CLIMB_MPS, DESCENT_DECEL));
+    if (d >= leg.taxiOut && d < leg.climbOut) allowed = Math.min(allowed, CLIMB_MPS);
     while (this.holdIndex < this.holds.length && this.holds[this.holdIndex] < d - 0.01) this.holdIndex++;
     const hold = this.holds[this.holdIndex];
-    if (hold != null && hold < leg.to && hold - d < TAXI_METERS) allowed = Math.min(allowed, limit(hold - d + 0.5, 0, TAXI_DECEL));
+    if (hold != null && hold < leg.to && (d < leg.taxiOut || d >= leg.taxiIn)) allowed = Math.min(allowed, limit(hold - d + 0.5, 0, TAXI_DECEL));
     return allowed;
   }
   advance(h) {
@@ -433,18 +454,24 @@ export class FlightMotion {
       distance: this.distance,
       speedMps: this.speed,
       waiting: this.dwell > 0,
+      waitSeconds: this.dwell,
       limitMps: null,
       posted: false,
       phase: this.realistic ? this.phase() : (this.done ? 'arrived' : 'cruising'),
       point: jitter && !this.done ? offsetPoint(exact, this.east, this.north) : exact,
     };
   }
+  // The part of remainingSeconds spent at gates and in line on the ground.
+  remainingWaitSeconds() {
+    if (!this.realistic) return 0;
+    let seconds = this.dwell;
+    for (let i = this.stopIndex; i < this.stops.length; i++) if (this.stops[i].at >= this.distance - 0.01) seconds += this.stops[i].dwell;
+    return seconds;
+  }
   remainingSeconds() {
     const d = this.distance, total = this.path.distanceMeters;
     if (!this.realistic) return (total - d) / this.topSpeedMps;
-    let seconds = this.table.times.at(-1) - this.timeAt(d) + this.dwell;
-    for (let i = this.stopIndex; i < this.stops.length; i++) if (this.stops[i].at >= d - 0.01) seconds += this.stops[i].dwell;
-    return seconds;
+    return this.table.times.at(-1) - this.timeAt(d) + this.remainingWaitSeconds();
   }
 }
 
@@ -453,7 +480,12 @@ export function createMotion(path, profile, options = {}) {
   return options.mode === 'fly' ? new FlightMotion(path, profile, options) : new Motion(path, profile, options);
 }
 
-// Expected trip time before playback. Uses a fixed seed so the estimate is stable while editing.
-export function estimateSeconds(path, profile, options) {
-  return createMotion(path, profile, { ...options, seed: 1 }).remainingSeconds();
+// Expected trip time before playback, and how much of it is waiting (for flights,
+// how much is before leaving the gate, so the rest compares with an airline schedule). Roads use a fixed seed so
+// the estimate is stable while editing; flights use the middle of each random wait.
+export function estimateTrip(path, profile, options) {
+  const motion = createMotion(path, profile, { ...options, ...(options.mode === 'fly' ? { random: () => 0.5 } : { seed: 1 }) });
+  const gateSeconds = options.mode === 'fly' && motion.realistic ? motion.stops.filter(stop => stop.kind === 'boarding').reduce((sum, stop) => sum + stop.dwell, 0) : 0;
+  return { seconds: motion.remainingSeconds(), waitSeconds: motion.remainingWaitSeconds(), gateSeconds };
 }
+export function estimateSeconds(path, profile, options) { return estimateTrip(path, profile, options).seconds; }

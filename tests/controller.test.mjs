@@ -14,6 +14,8 @@ async function fixture(initial = {}) {
   const adapter = { status: async () => ({ available: true, message: 'Ready' }), list: async () => devices,
     prepare: async () => calls.push('prepare'), set: async () => calls.push('set'), clear: async () => calls.push('clear'),
     reset: async device => calls.push(`reset:${device.id}`), dispose: async () => {} };
+  // Real adapters return a separate instance; sharing one lets each test replace its methods.
+  adapter.successor = connection => ({ ...adapter, connection, update: async () => {}, dispose: async () => { calls.push(`dispose:${connection}`); } });
   const c = new Controller({ adapters: { android: adapter }, store, now: () => timestamp }); await c.init();
   const initCalls = [...calls]; calls.length = 0;
   return { c, adapter, store, calls, initCalls, advance: ms => { timestamp += ms; }, disconnect: () => { devices = []; },
@@ -369,7 +371,6 @@ test('Wi-Fi selection persists and fixed sessions reconnect only on the selected
   assert.equal(store.data.preferences.connection, 'wifi');
   await c.applyLocation(point);
   assert.equal(store.data.session.connection, 'wifi');
-  await assert.rejects(c.setConnection('usb'), /Restore/);
   await assert.rejects(c.connectWifi({platform: 'android', endpoint: '192.168.1.20:40567'}), /Restore/);
   disconnect();
   advance(6000); await c.scanDevices(); await c.scanDevices();
@@ -412,16 +413,17 @@ test('active USB handoff keeps the same point, journals Wi-Fi, resumes route and
   adapter.prepareWifi = async d => { assert.equal(d.id, phone.id); assert.equal(c.state.session.status, 'active'); assert.equal(c.state.route.status, 'paused'); return wifiPhone; };
   adapter.set = async (d, target) => {
     assert.equal(d.connection, 'wifi'); assert.equal(target.latitude, 0); assert.equal(target.longitude, 0);
-    assert.equal(store.data.session.connection, 'wifi'); assert.equal(store.data.session.serial, wifiPhone.serial);
+    assert.equal(c.state.session.status, 'active'); assert.equal(c.state.session.id, oldId);
     return {ok: true};
   };
   calls.length = 0;
   await c.setConnection('wifi');
   assert.equal(c.state.session.status, 'active');
+  assert.equal(store.data.session.connection, 'wifi'); assert.equal(store.data.session.serial, wifiPhone.serial);
   assert.notEqual(c.state.session.id, oldId);
   assert.equal(c.state.session.hardwareId, phone.serial);
   assert.equal(c.state.route.status, 'running'); assert.equal(c.state.route.traveledMeters, 320);
-  assert.equal(adapter.connection, 'wifi'); assert.ok(!calls.includes('clear'));
+  assert.equal(c.adapters.android.connection, 'wifi'); assert.ok(!calls.includes('clear'));
   await c.sessionEnded({deviceId: phone.id, sessionId: oldId, error: 'Old USB closed'});
   assert.equal(c.state.session.status, 'active');
 });
@@ -431,33 +433,73 @@ test('Wi-Fi preflight failure or different phone leaves the active USB stream un
     adapter.prepareWifi = async () => { if (!result) throw new Error('Not found'); return result; };
     await assert.rejects(c.switchToWifi(phone.id), /USB/);
     assert.equal(c.state.session.status, 'active'); assert.equal(c.state.preferences.connection, 'usb');
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, ['dispose:wifi']);
   }
 });
-test('failed Wi-Fi Set recovers USB at the same point without Restore', async () => {
-  const {c, adapter, calls, store} = await fixture(); await c.applyLocation(point);
+test('a failed Wi-Fi Set never touches the USB connection that holds the location', async () => {
+  const {c, adapter, calls, store} = await fixture(); await c.applyLocation(point); calls.length = 0;
+  const id = c.state.session.id, targets = [];
   adapter.prepareWifi = async () => wifiPhone;
-  const targets = [];
-  adapter.set = async (d, target) => { targets.push([d.connection, target.latitude, target.longitude]); if (d.connection === 'wifi') throw new Error('Tunnel failed'); return {ok: true}; };
-  await assert.rejects(c.switchToWifi(phone.id), /still running over USB/);
-  assert.deepEqual(targets, [['wifi', 0, 0], ['usb', 0, 0]]);
-  assert.equal(c.state.session.status, 'active'); assert.equal(store.data.session.connection, 'usb');
-  assert.ok(!calls.includes('clear'));
+  adapter.set = async (d, target) => { targets.push([d.connection, target.latitude, target.longitude]); throw new Error('Tunnel failed'); };
+  await assert.rejects(c.switchToWifi(phone.id), /Tunnel failed Your location is still running over USB/);
+  assert.deepEqual(targets, [['wifi', 0, 0]]);
+  assert.deepEqual(calls, ['dispose:wifi']);
+  assert.equal(c.state.session.status, 'active'); assert.equal(c.state.session.id, id);
+  assert.equal(store.data.session.connection, 'usb'); assert.equal(c.adapters.android, adapter);
 });
-test('failed handoff and USB recovery keep an unresolved journal, never a false active state', async () => {
+test('if both connections fail during a switch the session waits for the old one, never a false active state', async () => {
   const {c, adapter, store} = await fixture(); await c.applyLocation(point);
   adapter.prepareWifi = async () => wifiPhone;
-  adapter.set = async () => { throw new Error('Disconnected'); };
-  await assert.rejects(c.switchToWifi(phone.id));
-  assert.equal(c.state.session.status, 'unknown'); assert.equal(store.data.session.status, 'unknown');
-  assert.equal(c.resumeSessionId, null);
+  adapter.set = async () => { await c.sessionEnded({deviceId: phone.id, sessionId: c.state.session.id, error: 'Cable pulled.'}); throw new Error('Tunnel failed'); };
+  await assert.rejects(c.switchToWifi(phone.id), error => !/still running/.test(error.message));
+  assert.equal(c.state.session.status, 'waiting'); assert.equal(store.data.session.status, 'waiting');
+  assert.equal(c.state.session.connection, 'usb');
 });
-test('failure to journal before handoff does not reset USB', async () => {
+test('a cable pulled during the switch still ends up live on Wi-Fi', async () => {
+  const {c, adapter} = await fixture(); await c.applyLocation(point);
+  adapter.prepareWifi = async () => wifiPhone;
+  adapter.set = async () => { await c.sessionEnded({deviceId: phone.id, sessionId: c.state.session.id, error: 'Cable pulled.'}); return {ok: true}; };
+  await c.switchToWifi(phone.id);
+  assert.equal(c.state.session.status, 'active'); assert.equal(c.state.session.connection, 'wifi');
+  assert.equal(c.resumeSessionId, c.state.session.id);
+});
+test('failure to journal the new connection keeps USB in charge', async () => {
   const {c, adapter, calls, store} = await fixture(); await c.applyLocation(point); calls.length = 0;
+  const id = c.state.session.id;
   adapter.prepareWifi = async () => wifiPhone;
   store.save = async () => { throw new Error('Disk full'); };
   await assert.rejects(c.switchToWifi(phone.id), /Disk full/);
-  assert.equal(c.state.session.status, 'active'); assert.deepEqual(calls, []);
+  assert.equal(c.state.session.status, 'active'); assert.equal(c.state.session.id, id);
+  assert.equal(c.state.session.connection, 'usb'); assert.equal(c.resumeSessionId, id);
+  assert.equal(c.adapters.android, adapter); assert.equal(adapter.connection, 'usb');
+  assert.deepEqual(calls, ['set', 'dispose:wifi']);
+});
+test('switching to USB without the cable leaves Wi-Fi running', async () => {
+  const {c, adapter, setDevices} = await fixture(); setDevices([wifiPhone]);
+  await c.setConnection('wifi'); await c.applyLocation(point);
+  const id = c.state.session.id;
+  setDevices([]);
+  await assert.rejects(c.setConnection('usb'), /not found over USB.*still running over Wi-Fi/);
+  assert.equal(c.state.session.id, id); assert.equal(c.state.session.status, 'active');
+  assert.equal(c.state.preferences.connection, 'wifi'); assert.equal(c.adapters.android, adapter);
+});
+test('an unplugged phone can be picked up on Wi-Fi without Restore', async () => {
+  const {c, calls, setDevices, disconnect, advance} = await fixture(); await c.applyLocation(point);
+  disconnect(); await c.scanDevices(); await c.scanDevices();
+  assert.equal(c.state.session.status, 'waiting');
+  setDevices([wifiPhone]); calls.length = 0; advance(1000);
+  await c.setConnection('wifi');
+  assert.equal(c.state.session.status, 'active'); assert.equal(c.state.session.serial, wifiPhone.serial);
+  assert.equal(c.state.session.latitude, point.latitude);
+  assert.ok(calls.includes('set')); assert.ok(!calls.includes('clear'));
+});
+test('after a restart, changing connection keeps the record but sends nothing until asked', async () => {
+  const previous = {...point, platform: 'android', serial: phone.serial, connection: 'usb', status: 'active'};
+  const {c, calls, setDevices} = await fixture({session: previous});
+  setDevices([wifiPhone]);
+  await c.setConnection('wifi'); await c.scanDevices();
+  assert.equal(c.state.session.status, 'unknown'); assert.equal(c.state.session.connection, 'wifi');
+  assert.ok(!calls.includes('set') && !calls.includes('clear'));
 });
 test('idle USB handoff selects verified Wi-Fi without sending any location', async () => {
   const {c, adapter, calls} = await fixture(); adapter.prepareWifi = async () => wifiPhone;

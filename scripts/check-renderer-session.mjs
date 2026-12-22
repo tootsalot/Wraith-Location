@@ -185,7 +185,14 @@ try {
   assert.equal(handedOff.session.connection, 'wifi'); assert.equal(handedOff.route.status, 'running');
   assert.deepEqual((await page.evaluate(() => window.wraithFixture.getCalls())).filter(c => c.method === 'switchToWifi'), [{method: 'switchToWifi', deviceId: phone.id}]);
   await openConnections();
-  await page.evaluate(async () => { const s = await window.wraith.getState(); await window.wraithFixture.setState({preferences: {...s.preferences, connection: 'usb'}}); });
+  assert.equal(await page.locator('[data-connection="usb"]').isEnabled(), true, 'A live Wi-Fi location can switch back to USB.');
+  assert.equal(await page.locator('#switch-to-wifi').textContent(), 'Switch to USB');
+  await page.waitForTimeout(500);
+  await page.screenshot({path: path.join(artifacts, 'wraith-switch-to-usb.png')});
+  await page.locator('#switch-to-wifi').click();
+  await page.waitForFunction(() => !document.querySelector('#wifi-dialog').open);
+  assert.equal((await page.evaluate(() => window.wraith.getState())).session.connection, 'usb');
+  await openConnections();
   await page.evaluate(() => window.wraithFixture.setState({session: null, route: null, devices: []}));
   await page.locator('[data-connection="wifi"]').click();
   await page.locator('#wifi-manual').evaluate(el => { el.open = true; });
@@ -202,6 +209,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('#wifi-connect-button').disabled);
   const wifiCalls = (await page.evaluate(() => window.wraithFixture.getCalls())).filter(call => ['setConnection', 'connectWifi'].includes(call.method));
   assert.deepEqual(wifiCalls, [
+    {method: 'setConnection', connection: 'usb'},
     {method: 'setConnection', connection: 'wifi'},
     {method: 'connectWifi', platform: 'android', endpoint: '192.168.1.20:37123', code: '123456'},
     {method: 'connectWifi', platform: 'android', endpoint: '192.168.1.20:40567'},

@@ -11,6 +11,7 @@ const REPLACEABLE_SESSION_STATUSES = new Set(['unknown', 'waiting', 'error']);
 const USABLE_REPLACEMENT_STATES = new Set(['ready', 'setup-required']);
 const NOTIFICATION_TYPES = ['arrived', 'attention', 'autoPaused', 'reconnected'];
 const WANDER_LINGER_SECONDS = [30, 180];
+const connectionName = connection => connection === 'wifi' ? 'Wi-Fi' : 'USB';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class Controller extends EventEmitter {
@@ -19,6 +20,7 @@ export class Controller extends EventEmitter {
     // `loaded` tells the interface that preferences are real, not constructor defaults.
     this.state = { loaded: false, devices: [], runtime: {}, session: null, savedPlaces: [], recentPlaces: [], savedRoutes: [], preferences: {}, providers: null, busy: false, warning: null };
     this.scanning = null;
+    this.successor = null; // The adapter taking over during a connection switch.
     this.now = now; this.network = network; this.networkCheckedAt = -Infinity;
     this.resumeSessionId = null;
     this.retryAt = 0;
@@ -195,16 +197,30 @@ export class Controller extends EventEmitter {
   async setConnection(connection) {
     if (!['usb', 'wifi'].includes(connection)) throw new Error('Choose USB or Wi-Fi.');
     if (connection === (this.state.preferences.connection || 'usb')) return this.snapshot();
-    if (connection === 'wifi' && this.state.session?.status === 'active' && (this.state.session.connection || 'usb') === 'usb') return this.switchToWifi(this.state.session.deviceId);
-    return this.exclusive(async () => {
-      if (this.state.session) throw new Error('Restore the current location before changing connections.');
-      const previous = this.state.preferences.connection;
+    if (this.state.session?.status === 'active') return this.switchConnection(this.state.session.deviceId, connection);
+    // Nothing is live to hand over. Keep the record and look for the same phone on the other
+    // connection, so an unplugged cable or lost Wi-Fi never forces a restore that can't be sent.
+    await this.exclusive(async () => {
+      const current = this.state.session, previous = this.state.preferences.connection;
+      const saved = current && { connection: current.connection, message: current.message };
       this.state.preferences.connection = connection;
-      try { await this.persist(); } catch (error) { this.state.preferences.connection = previous; throw error; }
+      if (current) {
+        current.connection = connection;
+        current.message = `Looking for this phone over ${connectionName(connection)}. ${this.canResume(current) ? 'Wraith will resume the selected location when it appears.' : 'When it appears, choose Retry location or Restore.'}`;
+      }
+      try { await this.persist(); } catch (error) { this.state.preferences.connection = previous; if (current) Object.assign(current, saved); throw error; }
       for (const adapter of Object.values(this.adapters)) adapter.connection = connection;
       this.state.devices = [];
+      this.retryAt = 0;
       await this.scan();
+      const device = current && this.state.session === current && this.state.devices.find(item => item.id === current.deviceId);
+      if (device) {
+        Object.assign(current, { serial: device.serial, ...(device.hardwareId ? { hardwareId: device.hardwareId } : {}) });
+        await this.persist();
+      }
     });
+    await this.reconnectIfNeeded();
+    return this.snapshot();
   }
   useTailscale(value) {
     const next = value ? { host: tailscaleAddress(value.host), serial: text(value.serial, '', 80), name: text(value.name, 'iPhone', 120), osVersion: text(value.osVersion, '', 40) } : null;
@@ -228,13 +244,18 @@ export class Controller extends EventEmitter {
       try { await this.persist(); } catch (error) { this.useTailscale(previous); throw error; }
     });
   }
-  async switchToWifi(id) {
+  switchToWifi(id) { return this.switchConnection(id, 'wifi'); }
+  // iOS returns to the real location when the connection sending a simulated one closes. So the
+  // new connection takes over the location first, and only then does the old one close.
+  async switchConnection(id, connection) {
     return this.exclusive(async () => {
-      const usb = this.device(id), current = this.state.session, adapter = this.adapters[usb.platform];
-      if (usb.connection !== 'usb' || usb.state !== 'ready') throw new Error('Connect and prepare your phone over USB first.');
-      if (current && (current.deviceId !== id || current.status !== 'active')) throw new Error('Retry or restore this phone’s session before switching.');
+      const from = this.device(id), current = this.state.session, adapter = this.adapters[from.platform];
+      const name = connectionName(connection);
+      if (from.connection === connection) throw new Error(`This phone already uses ${name}.`);
+      if (connection === 'wifi' && from.state !== 'ready') throw new Error('Connect and prepare your phone over USB first.');
+      if (current && (current.deviceId !== id || current.status !== 'active')) throw new Error('The phone connection changed. Try switching again.');
       const wasRunning = this.state.route?.status === 'running';
-      this.pauseRouteMotion('Checking Wi-Fi. Holding the current route location.');
+      this.pauseRouteMotion(`Switching to ${name}. Holding the current route location.`);
       const resumeMotion = () => {
         if (wasRunning && this.state.route?.status === 'paused' && this.state.session?.status === 'active' && !this.closing && !this.suspended) {
           this.state.route.status = 'running';
@@ -242,65 +263,52 @@ export class Controller extends EventEmitter {
           this.motion?.halt();
           this.routeStepAt = this.clock(); this.scheduleRouteTick();
         }
-        // The handoff briefly marks the session as reconnecting, which stops drift.
         if (!this.routeLocked()) this.startDrift(this.state.session);
       };
-      let touched = false, transport = usb;
-      const chooseTransport = device => {
-        for (const item of Object.values(this.adapters)) item.connection = device.connection;
+      const use = (device, item) => {
+        this.adapters[device.platform] = item;
+        for (const each of Object.values(this.adapters)) each.connection = device.connection;
         this.state.preferences.connection = device.connection;
         this.state.devices = [device];
-        if (current) {
-          Object.assign(current, {id: randomUUID(), serial: device.serial, connection: device.connection,
-            ...(device.hardwareId ? {hardwareId: device.hardwareId} : {}),
-            status: 'reconnecting', lastRefreshAt: null, refreshCount: 0, message: `Connecting over ${device.connection === 'wifi' ? 'Wi-Fi' : 'USB'}…`});
-          this.resumeSessionId = current.id;
-        }
       };
       try {
         this.notify();
-        // Keep the USB location stream until the same trusted phone answers over Wi-Fi.
-        const wireless = await adapter.prepareWifi(usb);
-        if (wireless?.id !== usb.id || wireless.platform !== usb.platform || wireless.connection !== 'wifi' || wireless.state !== 'ready') throw new Error('The same phone is not ready on Wi-Fi. Keep the USB cable connected.');
-        if (this.closing || this.suspended || (current && (this.state.session !== current || current.status !== 'active'))) throw new Error('The phone connection changed while checking Wi-Fi.');
-        if (current) {
-          current.status = 'reconnecting'; current.message = 'Switching this location to Wi-Fi…';
-          try { await this.persist(); } catch (error) { current.status = 'active'; throw error; }
-          touched = true; this.notify();
-          await adapter.reset(usb); // Close the transport without sending a real-location restore.
+        const next = current ? this.successor = adapter.successor(connection) : adapter;
+        const to = connection === 'wifi' ? await adapter.prepareWifi(from) : (await next.list()).find(device => device.id === id);
+        if (to?.id !== id || to.platform !== from.platform || to.connection !== connection || to.state !== 'ready') {
+          throw new Error(connection === 'wifi' ? 'The same phone is not ready on Wi-Fi. Keep the USB cable connected.' : to?.detail || 'This phone was not found over USB. Connect the cable and unlock the phone, then try again.');
         }
-        chooseTransport(wireless); transport = wireless;
-        await this.persist(); this.notify();
+        if (this.closing || this.suspended) throw new Error('The switch was interrupted.');
+        const { latitude, longitude } = current || {}, sessionId = randomUUID();
+        const result = current && await next.set(to, { latitude, longitude, sessionId, reconnecting: true });
+        if (this.closing || this.suspended) throw new Error('The switch was interrupted.');
+        // The old connection may have dropped meanwhile; the new one holds the location either way.
+        const before = { ...current };
+        use(to, next);
         if (current) {
-          const result = await adapter.set(wireless, {latitude: current.latitude, longitude: current.longitude, sessionId: current.id, reconnecting: true});
-          if (this.closing || this.suspended || current.status !== 'reconnecting') throw new Error('The Wi-Fi connection was interrupted.');
+          Object.assign(current, { id: sessionId, serial: to.serial, connection, ...(to.hardwareId ? { hardwareId: to.hardwareId } : {}), refreshCount: 0 });
           this.confirmActive(current, result);
-          current.message = 'Connected over Wi-Fi. You can unplug the USB cable.';
-          await this.persist();
+          current.message = connection === 'wifi' ? 'Connected over Wi-Fi. You can unplug the USB cable.' : 'Connected over USB. Keep the cable connected.';
+        }
+        try { await this.persist(); }
+        catch (error) {
+          use(from, adapter);
+          if (current) { Object.assign(current, before); this.resumeSessionId = current.id; }
+          throw error;
+        }
+        if (current) {
+          await adapter.dispose({ restore: false }).catch(() => {});
+          // Closing the old connection may clear the phone's location, so send it again at once.
+          if (current.status === 'active') {
+            await next.update(to, { latitude, longitude, sessionId }).catch(error => this.sessionEnded({ deviceId: id, sessionId, error: error.message }));
+          }
         }
         resumeMotion();
       } catch (error) {
-        if (touched && current && !this.closing && !this.suspended) {
-          try {
-            await adapter.reset(transport);
-            chooseTransport(usb); transport = usb;
-            await this.persist();
-            const result = await adapter.set(usb, {latitude: current.latitude, longitude: current.longitude, sessionId: current.id, reconnecting: true});
-            if (this.closing || this.suspended || current.status !== 'reconnecting') throw new Error('USB recovery was interrupted.');
-            this.confirmActive(current, result); await this.persist(); resumeMotion();
-          } catch (recoveryError) {
-            current.status = 'unknown'; current.autoReconnect = false; this.resumeSessionId = null;
-            current.message = `Connection needs attention: ${recoveryError.message}. Reconnect this phone and Retry or Restore.`;
-            await this.persist();
-          }
-        } else {
-          if (!current && this.state.preferences.connection === 'wifi') {
-            chooseTransport(usb); await this.persist();
-          }
-          resumeMotion();
-        }
-        throw new Error(`${error.message}${current?.status === 'active' ? ' Your location is still running over USB.' : ''}`);
-      }
+        if (this.successor) await this.successor.dispose({ restore: false }).catch(() => {});
+        resumeMotion();
+        throw new Error(`${error.message}${current?.status === 'active' ? ` Your location is still running over ${connectionName(from.connection)}.` : ''}`);
+      } finally { this.successor = null; }
     });
   }
   async connectWifi(input) {
@@ -641,7 +649,7 @@ export class Controller extends EventEmitter {
           ({ point, distance } = step);
           Object.assign(route, {
             traveledMeters: distance, remainingSeconds: this.motion.remainingSeconds(),
-            speedMph: step.speedMps / MPS_PER_MPH, waiting: step.waiting, ...(step.phase ? { flightPhase: step.phase } : {}),
+            speedMph: step.speedMps / MPS_PER_MPH, waiting: step.waiting, waitSeconds: step.waitSeconds, ...(step.phase ? { flightPhase: step.phase } : {}),
             limitMph: step.limitMps == null ? null : step.limitMps / MPS_PER_MPH, limitPosted: step.posted,
           });
         }
@@ -958,6 +966,6 @@ export class Controller extends EventEmitter {
     this.stopDrift();
     if (this.routeUpdate) await this.routeUpdate.catch(() => {});
     if (this.scanning) await this.scanning.catch(() => {});
-    await Promise.allSettled(Object.values(this.adapters).map(adapter => adapter.dispose(options)));
+    await Promise.allSettled([...Object.values(this.adapters), ...(this.successor ? [this.successor] : [])].map(adapter => adapter.dispose(options)));
   }
 }

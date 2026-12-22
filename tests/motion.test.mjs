@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Motion, MODES, findTurns, estimateSeconds, DRIVE_OVER_LIMIT_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph, FlightMotion, FLIGHT_GATE_MINUTES, FLIGHT_HOLD_SECONDS, createMotion } from '../backend/motion.mjs';
+import { Motion, MODES, findTurns, estimateSeconds, estimateTrip, DRIVE_OVER_LIMIT_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph, FlightMotion, FLIGHT_GATE_MINUTES, FLIGHT_HOLD_SECONDS, FLIGHT_ARRIVAL_HOLD_SECONDS, createMotion } from '../backend/motion.mjs';
 import { flightPath } from '../backend/routing.mjs';
 import { measurePath, distanceBetween, pointAlong, MPS_PER_MPH, simplifyPath } from '../backend/geo.mjs';
 
@@ -116,12 +116,14 @@ test('a flight waits at the gate, taxis, holds, takes off, cruises, lands and ta
   const motion = new FlightMotion(longPath, longFlight.profile, { realistic: true, topSpeedMph: 520, seed: 4 });
   const samples = flySample(motion);
   const phases = samples.map(s => s.phase).filter((phase, i, all) => phase !== all[i - 1]);
-  assert.deepEqual(phases, ['boarding', 'taxiing', 'holding', 'takeoff', 'climbing', 'cruising', 'descending', 'landing', 'taxiing', 'arrived']);
+  assert.deepEqual(phases, ['boarding', 'taxiing', 'holding', 'takeoff', 'climbing', 'cruising', 'descending', 'landing', 'taxiing', 'parking', 'taxiing', 'arrived']);
   const boarding = samples.filter(s => s.phase === 'boarding').length;
   const gate = FLIGHT_GATE_MINUTES.defaultMinutes * 60;
   assert.ok(boarding >= gate - 1 && boarding <= gate * 1.4 + 1, `boarding ${boarding}`);
   const holding = samples.filter(s => s.phase === 'holding').length;
   assert.ok(holding >= FLIGHT_HOLD_SECONDS[0] - 1 && holding <= FLIGHT_HOLD_SECONDS[1] + 1);
+  const parking = samples.filter(s => s.phase === 'parking').length;
+  assert.ok(parking >= FLIGHT_ARRIVAL_HOLD_SECONDS[0] - 1 && parking <= FLIGHT_ARRIVAL_HOLD_SECONDS[1] + 1);
   // Within a second of leaving the runway the aircraft may still be braking through 18 mph.
   assert.ok(samples.filter(s => s.phase === 'taxiing').every(s => mph(s.speedMps) <= 19), 'Taxi stays near 18 mph.');
   const cruise = samples.filter(s => s.phase === 'cruising').map(s => mph(s.speedMps));
@@ -130,7 +132,7 @@ test('a flight waits at the gate, taxis, holds, takes off, cruises, lands and ta
   // creep at walking pace into the gate or the runway hold.
   for (let i = 1; i < samples.length; i++) assert.ok(Math.abs(samples[i].speedMps - samples[i - 1].speedMps) <= (samples[i].waiting ? 3 : 2.5) + 1e-9);
   const minutes = samples.length / 60;
-  assert.ok(minutes > 125 && minutes < 175, `total ${minutes} min with a 45 to 63 min gate wait`);
+  assert.ok(minutes > 155 && minutes < 210, `total ${minutes} min with a 45 to 63 min gate wait`);
   assert.deepEqual(samples.at(-1).point, pointAlong(longPath, longPath.distanceMeters));
 });
 
@@ -141,8 +143,56 @@ test('flight remaining time is close to the real trip and counts down', () => {
   while (!motion.done) { motion.step(1); seconds++; if (seconds === 3000) halfway.push(motion.remainingSeconds()); }
   assert.ok(Math.abs(estimate - seconds) < 4 * 60, `estimate ${estimate} actual ${seconds}`);
   assert.ok(Math.abs(halfway[0] - (seconds - 3000)) < 4 * 60);
-  // The planning estimate uses its own random gate wait, which can differ by up to 40% of 45 min.
-  assert.ok(Math.abs(estimateSeconds(longPath, longFlight.profile, { mode: 'fly', realistic: true, topSpeedMph: 520 }) - seconds) < 4 * 60 + 0.4 * 45 * 60);
+  // The planning estimate uses the middle of each wait: gate within 9 min, takeoff line within 5, arrival gate within 3.
+  assert.ok(Math.abs(estimateSeconds(longPath, longFlight.profile, { mode: 'fly', realistic: true, topSpeedMph: 520 }) - seconds) < (4 + 9 + 5 + 3) * 60);
+});
+
+test('trip estimates include every wait and say how long they are', () => {
+  const trip = flightPath([{latitude: 41.8789, longitude: -87.6359}, {latitude: 43.0389, longitude: -87.9065}, {latitude: 42.3314, longitude: -83.0458}]);
+  const path = measurePath(trip.coordinates), options = { mode: 'fly', realistic: true, topSpeedMph: 520 };
+  const short = estimateTrip(path, trip.profile, { ...options, gateMinutes: 30 }), long = estimateTrip(path, trip.profile, { ...options, gateMinutes: 60 });
+  // Two flights, each with the middle gate wait (20% extra), takeoff line (15 min) and wait for a gate (5 min).
+  assert.ok(Math.abs(long.gateSeconds - 2 * 72 * 60) < 1e-6);
+  assert.ok(Math.abs(long.waitSeconds - 2 * (72 + 15 + 5) * 60) < 1e-6);
+  assert.ok(Math.abs((long.seconds - short.seconds) - (long.waitSeconds - short.waitSeconds)) < 1e-6);
+  assert.equal(estimateTrip(path, trip.profile, { ...options, realistic: false }).waitSeconds, 0);
+  // Play the flight: the time spent waiting matches what the remaining time promised.
+  const motion = createMotion(path, trip.profile, { ...options, gateMinutes: 30, seed: 6 });
+  const promised = motion.remainingWaitSeconds(), waited = flySample(motion).filter(s => s.waiting).length;
+  assert.ok(Math.abs(promised - waited) <= 4, `promised ${promised} waited ${waited}`);
+  assert.equal(motion.remainingWaitSeconds(), 0);
+});
+
+test('flights take about as long after the gate wait as airline schedules', () => {
+  // Southwest's published average flight times in minutes (December 2026), averaged over both directions
+  // where both were found, because the model has no wind.
+  const airports = { PHX: [33.4343, -112.0116], BUR: [34.2007, -118.3587], LAX: [33.9425, -118.4081], LAS: [36.0801, -115.1522], DAL: [32.8471, -96.8518], HOU: [29.6454, -95.2789], DEN: [39.8617, -104.6731], MDW: [41.786, -87.7524], BWI: [39.1754, -76.6684] };
+  for (const [from, to, minutes] of [['DAL', 'HOU', 70], ['LAX', 'LAS', 76], ['PHX', 'BUR', 88], ['DEN', 'MDW', 148], ['BWI', 'LAX', 320]]) {
+    const trip = flightPath([from, to].map(code => ({ latitude: airports[code][0], longitude: airports[code][1] })));
+    const { seconds, gateSeconds } = estimateTrip(measurePath(trip.coordinates), trip.profile, { mode: 'fly', realistic: true, topSpeedMph: 520 });
+    assert.ok(Math.abs((seconds - gateSeconds) / 60 - minutes) < 10, `${from} to ${to}: ${(seconds - gateSeconds) / 60} min, schedule ${minutes}`);
+  }
+});
+
+test('the shortest allowed flight still completes every phase', () => {
+  const trip = flightPath([{ latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.181 }]);
+  const motion = new FlightMotion(measurePath(trip.coordinates), trip.profile, { realistic: true, topSpeedMph: 520, seed: 3 });
+  const estimate = motion.remainingSeconds(), samples = flySample(motion);
+  assert.ok(motion.done);
+  for (const phase of ['boarding', 'holding', 'takeoff', 'climbing', 'descending', 'landing', 'parking']) assert.ok(samples.some(s => s.phase === phase), phase);
+  assert.ok(Math.abs(estimate - samples.length) < 60);
+});
+
+test('road estimates include red lights, and the wait counts down to zero', () => {
+  const path = measurePath([[0, 0], [0.004, 0], [0.008, 0]]), options = { mode: 'drive', realistic: true, topSpeedMph: 60, random: () => 0 };
+  const motion = new Motion(path, { spans: [[0, 2, 48, 1]], signals: [1] }, options);
+  const clear = new Motion(path, { spans: [[0, 2, 48, 1]], signals: [] }, options);
+  assert.equal(motion.remainingWaitSeconds(), MODES.drive.dwell[0]);
+  assert.equal(clear.remainingWaitSeconds(), 0);
+  assert.ok(motion.remainingSeconds() >= clear.remainingSeconds() + MODES.drive.dwell[0]);
+  const waits = run(motion, 200).filter(s => s.waiting).map(s => s.waitSeconds);
+  assert.ok(waits.length && waits.every((s, i) => s > 0 && (i === 0 || s < waits[i - 1])));
+  assert.equal(motion.remainingWaitSeconds(), 0);
 });
 
 test('every leg of a multi-stop flight gets its own gate wait and landing', () => {

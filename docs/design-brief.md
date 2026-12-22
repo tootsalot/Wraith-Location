@@ -1,6 +1,6 @@
 # Wraith design brief
 
-Status: version 0.5.0. See `validation.md` for what has been checked and
+Status: version 0.5.1. See `validation.md` for what has been checked and
 `hardware-test-matrix.md` for real-device results.
 
 ## Product
@@ -11,7 +11,7 @@ Android phone's location from a computer, over USB or Wi-Fi.
 - One phone session at a time: hold a place, or follow a route.
 - Routes run through up to 12 ordered stops as a drive, bike ride, walk or flight, sending a
   position every second. Flights follow great-circle legs planned offline, with a gate wait,
-  taxi, hold, takeoff, climb, cruise, descent, landing and taxi-in for each leg.
+  taxi, takeoff line, climb, cruise, descent, landing, a wait for a gate and taxi-in for each leg.
 - Travel guardrails (on by default) keep each mode's speed in a believable range, keep
   flights realistic with at least a 30 minute gate wait, and refuse jumps over 1 km from
   the held location. Turning them off turns the limits into warnings.

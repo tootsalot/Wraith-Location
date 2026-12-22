@@ -6,11 +6,11 @@ import {
   createIcons, MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight,
   Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check,
   Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor,
-  ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi,
+  ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock,
 } from 'lucide';
 import { createPreviewBridge } from './preview.js';
 import { measurePath, distanceBetween } from '../backend/geo.mjs';
-import { MODES, FLIGHT_GATE_MINUTES, FLIGHT_PHASES, JUMP_WARN_METERS, TRAVEL_GUIDE, clampGateMinutes, clampSpeedMph, estimateSeconds, guardSpeedMph, guideWarning } from '../backend/motion.mjs';
+import { MODES, FLIGHT_GATE_MINUTES, FLIGHT_PHASES, JUMP_WARN_METERS, TRAVEL_GUIDE, clampGateMinutes, clampSpeedMph, estimateTrip, guardSpeedMph, guideWarning } from '../backend/motion.mjs';
 import { version } from '../package.json';
 
 const isPreview = !window.wraith;
@@ -25,7 +25,7 @@ document.documentElement.classList.toggle('host-mac', detectedHost === 'mac');
 document.documentElement.classList.toggle('desktop-app', !isPreview);
 const api = window.wraith || createPreviewBridge();
 const dismissedWifi = new Set();
-const icons = { MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight, Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check, Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor, ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi };
+const icons = { MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight, Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check, Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor, ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock };
 const modeIcons = { drive: 'car', bike: 'bike', walk: 'footprints', fly: 'plane' };
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
@@ -262,7 +262,7 @@ $('#app').innerHTML = `
     <p class="sheet-intro">Keep your phone and computer on the same Wi-Fi network. Leave the cable connected until Wraith confirms the switch.</p>
     <div class="location-modes" role="group" aria-label="Connection method"><button data-connection="usb">USB cable</button><button data-connection="wifi">Wi-Fi</button></div>
     <p id="wifi-status" class="settings-note" role="status"></p>
-    <div id="wifi-handoff" class="settings-group" hidden><button id="switch-to-wifi" class="primary-button">Switch to Wi-Fi</button><p class="settings-note">Your current location carries over. A running route pauses during the switch and continues once connected.</p><p id="wifi-android-note" class="settings-note" hidden>This enables Android network debugging on port 5555. Use a trusted network; restart the phone to turn it off.</p></div>
+    <div id="wifi-handoff" class="settings-group" hidden><button id="switch-to-wifi" class="primary-button">Switch to Wi-Fi</button><p class="settings-note">Your current location carries over: the new connection takes over before the old one closes. A running route pauses during the switch and continues once connected.</p><p id="wifi-android-note" class="settings-note" hidden>This enables Android network debugging on port 5555. Use a trusted network; restart the phone to turn it off.</p></div>
     <details id="wifi-manual"><summary>Manual setup and troubleshooting</summary>
     <label class="field-label" for="wifi-phone">Your phone</label><select id="wifi-phone" class="text-input"><option value="ios">iPhone (iOS 17.4 or later)</option><option value="android">Android (Android 11 or later)</option></select>
     <div id="wifi-ios" class="settings-group">
@@ -287,7 +287,7 @@ $('#app').innerHTML = `
       <p class="settings-note">Once connected, close this panel and choose Prepare if needed. Keep Location on and select Appium Settings as the mock location app. Android 8–10 can switch from an authorized USB connection.</p>
     </div>
     </details>
-    <p class="settings-note">Allow Wraith and its device tools through your computer’s local-network and firewall prompts. Guest Wi-Fi, client isolation and some VPNs can stop devices finding each other. Keep Wraith open, and restore real location before disconnecting.</p>
+    <p class="settings-note">Allow Wraith and its device tools through your computer’s local-network and firewall prompts. Guest Wi-Fi, client isolation and some VPNs can stop devices finding each other. Keep Wraith open. Before you turn off Wi-Fi, switch to USB or restore real location.</p>
     <div class="dialog-actions"><button id="wifi-refresh" class="primary-button inline">Refresh phones</button></div>
   </dialog>
 
@@ -557,8 +557,8 @@ function routeEstimate() {
   if (!routePlan || !planPath) return null;
   const mode = playbackMode(), top = shownSpeed(mode, routeSpeeds[mode] ?? MODES[mode].defaultMph), gate = clampGateMinutes(gateMinutes, guarded());
   const key = `${routePlan.id}:${mode}:${realisticMotion}:${top}:${gate}`;
-  if (estimateCache?.key !== key) estimateCache = { key, seconds: estimateSeconds(planPath, routePlan.profile, { mode, realistic: realisticMotion, topSpeedMph: top, gateMinutes: gate }) };
-  return estimateCache.seconds;
+  if (estimateCache?.key !== key) estimateCache = { key, trip: estimateTrip(planPath, routePlan.profile, { mode, realistic: realisticMotion, topSpeedMph: top, gateMinutes: gate }) };
+  return estimateCache.trip;
 }
 // Recorded GPX tracks play in the selected mode; routed plans keep their network's mode.
 const playbackMode = () => routePlan && routePlan.provider !== 'gpx' && MODES[routePlan.mode] ? routePlan.mode : routeMode;
@@ -719,7 +719,11 @@ function renderRoute() {
     const flights = routePlan.waypoints.length - 1;
     const source = routePlan.provider === 'gpx' ? 'Recorded GPX track' : routePlan.provider === 'flight' ? `${flights} flight${flights === 1 ? '' : 's'}, shortest path over the globe` : `${MODES[mode].label} route via ${routePlan.provider === 'osrm' ? 'OSRM' : 'Valhalla'}`;
     const estimate = routeEstimate();
-    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate)}`}</span></div><p>${icon(modeIcons[mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>`);
+    const gateTime = estimate?.gateSeconds ? Math.ceil(estimate.gateSeconds / 60) * 60 : 0;
+    // Flights split off the gate wait, so the rest compares with an airline schedule.
+    const waits = gateTime ? `${routeTime(gateTime)} at the gate, then ${routeTime(Math.ceil(estimate.seconds / 60) * 60 - gateTime)} of taxi and flight${flights > 1 ? ', over all flights' : ''}`
+      : estimate?.waitSeconds > 0 ? `Includes about ${routeTime(estimate.waitSeconds)} waiting at lights and crossings` : '';
+    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate.seconds)}`}</span></div><p>${icon(modeIcons[mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>${waits ? `<p>${icon('clock')} ${waits}</p>` : ''}`);
   }
   renderMotionSettings(busy);
   const device = state.devices.find(d => d.id === selectedDeviceId);
@@ -811,7 +815,7 @@ function renderDock() {
       const stops = shown ? routeStops : [];
       $('#timeline-start').textContent = stops[0]?.label || 'Start';
       $('#timeline-end').textContent = stops.at(-1)?.label || 'Destination';
-      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? 'Paused' : route.status === 'starting' ? 'Starting…' : route.mode === 'fly' ? FLIGHT_PHASES[route.flightPhase] || 'Flying' : route.waiting ? 'Waiting at a light' : MODES[route.mode]?.verb || 'Moving';
+      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? 'Paused' : route.status === 'starting' ? 'Starting…' : route.mode === 'fly' ? `${FLIGHT_PHASES[route.flightPhase] || 'Flying'}${route.waiting && route.waitSeconds > 0 ? `, ${routeTime(route.waitSeconds)} left` : ''}` : route.waiting ? 'Waiting at a light' : MODES[route.mode]?.verb || 'Moving';
       setContent('#timeline-ticks', (shown ? signalTicks() : []).map(at => `<i class="timeline-tick${at <= progress ? ' passed' : ''}" style="left:${(at * 100).toFixed(2)}%"></i>`).join(''));
       $('#eta-time').textContent = route.status === 'completed' ? 'Arrived' : `${routeTime(route.remainingSeconds || 0)}`;
       $('#eta-distance').textContent = route.status === 'completed' ? miles(route.distanceMeters) : `${miles(Math.max(0, route.distanceMeters - (route.traveledMeters || 0)))} left`;
@@ -944,21 +948,24 @@ function renderView() {
 
 function handoffPhone() {
   const device = state.devices.find(device => device.id === (state.session?.deviceId || selectedDeviceId));
-  return (state.preferences.connection || 'usb') === 'usb' && device?.connection === 'usb' && device.state === 'ready' &&
-    (!state.session || state.session.status === 'active') ? device : null;
+  const connection = state.preferences.connection || 'usb';
+  if (device?.connection !== connection || device.state !== 'ready') return null;
+  // Without a location to carry over, choosing USB needs no handoff.
+  return state.session ? state.session.status === 'active' ? device : null : connection === 'usb' ? device : null;
 }
 function renderConnections() {
   const mode = state.preferences.connection || 'usb';
   const busy = pending || state.busy, phone = handoffPhone();
   document.querySelectorAll('[data-connection]').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.connection === mode));
-    button.disabled = busy || (button.dataset.connection !== mode && Boolean(state.session) && !phone);
+    button.disabled = busy;
   });
-  $('#wifi-status').textContent = busy ? 'Checking the connection… Keep USB connected.' : phone ? 'Ready to switch. Wraith will check this same phone over Wi-Fi first.' : state.session?.status === 'active' && mode === 'wifi' ? 'Connected over Wi-Fi. Restore real location before returning to USB.' : state.session ? 'Retry or restore this phone’s session before switching.' : `Using ${mode === 'wifi' ? 'Wi-Fi' : 'USB'}. ${state.devices.length} phone${state.devices.length === 1 ? '' : 's'} found.`;
+  $('#wifi-status').textContent = busy ? 'Checking the connection… Keep the cable connected.' : phone ? mode === 'usb' ? 'Ready to switch. Wraith will check this same phone over Wi-Fi first.' : 'Connected over Wi-Fi. To switch back, connect the cable and unlock your phone.' : state.session ? 'Your phone isn’t answering on this connection. Choose the other one to look for it there.' : `Using ${mode === 'wifi' ? 'Wi-Fi' : 'USB'}. ${state.devices.length} phone${state.devices.length === 1 ? '' : 's'} found.`;
   $('#wifi-handoff').hidden = !phone;
+  $('#switch-to-wifi').textContent = mode === 'wifi' ? 'Switch to USB' : 'Switch to Wi-Fi';
   $('#switch-to-wifi').disabled = $('#wifi-prompt-switch').disabled = Boolean(busy);
-  $('#wifi-prompt-android').hidden = $('#wifi-android-note').hidden = phone?.platform !== 'android';
-  $('#wifi-prompt').hidden = !phone || state.session?.status !== 'active' || !state.network?.wifi || dismissedWifi.has(phone.id) || (state.preferences.dismissedWifiPrompts || []).includes(phone.id) || isPreview || !state.preferences.onboardingComplete;
+  $('#wifi-prompt-android').hidden = $('#wifi-android-note').hidden = mode !== 'usb' || phone?.platform !== 'android';
+  $('#wifi-prompt').hidden = !phone || mode !== 'usb' || state.session?.status !== 'active' || !state.network?.wifi || dismissedWifi.has(phone.id) || (state.preferences.dismissedWifiPrompts || []).includes(phone.id) || isPreview || !state.preferences.onboardingComplete;
   $('#enable-iphone-wifi').disabled = busy || Boolean(state.session) || mode !== 'usb' || state.devices.find(device => device.id === selectedDeviceId)?.platform !== 'ios';
   const recoveringAndroid = state.session?.platform === 'android' && state.session?.connection === 'wifi' && ['waiting', 'unknown', 'error'].includes(state.session?.status);
   $('#wifi-pair-button').disabled = $('#wifi-connect-button').disabled = busy || (Boolean(state.session) && !recoveringAndroid) || mode !== 'wifi';
@@ -966,10 +973,12 @@ function renderConnections() {
   $('#wifi-ios').hidden = $('#wifi-phone').value !== 'ios';
   $('#wifi-android').hidden = $('#wifi-phone').value !== 'android';
 }
-async function switchToWifi() {
+async function switchConnection() {
   const phone = handoffPhone();
   if (!phone) return;
-  const result = await runOperation(() => api.switchToWifi(phone.id), 'Connected over Wi-Fi. You can unplug the USB cable.');
+  const result = phone.connection === 'usb'
+    ? await runOperation(() => api.switchToWifi(phone.id), 'Connected over Wi-Fi. You can unplug the USB cable.')
+    : await runOperation(() => api.setConnection('usb'), 'Connected over USB. Keep the cable connected.');
   if (result && $('#wifi-dialog').open) $('#wifi-dialog').close();
 }
 
@@ -1220,7 +1229,7 @@ function openConnections() {
   $('#wifi-dialog').showModal();
 }
 $('#connection-options').onclick = openConnections;
-$('#wifi-prompt-switch').onclick = $('#switch-to-wifi').onclick = switchToWifi;
+$('#wifi-prompt-switch').onclick = $('#switch-to-wifi').onclick = switchConnection;
 $('#wifi-prompt-dismiss').onclick = () => {
   const phone = handoffPhone();
   if (phone) { dismissedWifi.add(phone.id); savePreferences({ dismissWifiPrompt: phone.id }); }
@@ -1229,7 +1238,7 @@ $('#wifi-prompt-dismiss').onclick = () => {
 $('#wifi-phone').onchange = renderConnections;
 $('#wifi-dialog').addEventListener('close', () => { $('#wifi-pair-code').value = ''; });
 document.querySelectorAll('[data-connection]').forEach(button => {
-  button.onclick = () => button.dataset.connection === 'wifi' && handoffPhone() ? switchToWifi() : runOperation(() => api.setConnection(button.dataset.connection));
+  button.onclick = () => button.dataset.connection !== (state.preferences.connection || 'usb') && handoffPhone() ? switchConnection() : runOperation(() => api.setConnection(button.dataset.connection));
 });
 $('#enable-iphone-wifi').onclick = () => runOperation(() => api.connectWifi({platform: 'ios', deviceId: selectedDeviceId}), 'Wi-Fi enabled. Choose Wi-Fi above to find your iPhone.');
 $('#wifi-pair-form').onsubmit = async event => {

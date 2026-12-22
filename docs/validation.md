@@ -3,6 +3,17 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.5.1 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 210 unit tests pass, including the iPhone helper tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes with a fake phone, now including the switch from Wi-Fi back to USB. |
+| Flight times | Phoenix to Burbank takes about 1 hr 26 min after the gate wait, against about 1 hr 28 min on Southwest's schedule (simulated). |
+| Failed switches | Simulated tests cover a new connection that fails; the old one keeps holding the location. |
+| Real phone | Not recorded for switching between USB and Wi-Fi, or for the new flight times. |
+| Release check | `scripts/release-notes.mjs --tag v0.5.1` matches package.json and CHANGELOG.md. |
+
 ## 0.5.0 (Windows x64)
 
 | Check | Result |

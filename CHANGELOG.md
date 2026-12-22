@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+- Switch between USB and Wi-Fi in either direction without restoring your real location first. The new connection takes over the location before the old one closes, so an iPhone should no longer drop back to its real location while the switch to Wi-Fi is under way. A running route pauses during the switch and carries on from the same point. If the new connection fails, the old one keeps holding the location. Not yet tested on a real phone.
+- Pick up a phone on the other connection after a cable is unplugged or Wi-Fi drops. Choosing USB or Wi-Fi used to be blocked until you restored, which a disconnected phone couldn't do.
+- Show how much of a planned route's time is waiting, such as "Includes about 3 min waiting at lights and crossings". Flights split the total into the gate wait and the time after it, so you can compare the second part with an airline schedule. Flight totals now use the middle of the random gate and runway waits instead of one random pick, so they are usually closer to the real trip.
+- Make flights take about as long as real ones. They were roughly half an hour too short after the gate wait. Planes now wait 10 to 20 minutes in line for takeoff, climb and approach more slowly, and wait 2 to 8 minutes for a free gate after landing. Phoenix to Burbank takes about 1 hr 26 min after the gate wait instead of 1 hr, against about 1 hr 28 min on Southwest's schedule. Not yet tested on a real phone.
+- Count down the wait in the playback bar while a flight is at the gate, in line for takeoff or waiting for a gate after landing, such as "At the gate, 52 min left".
+
 ## 0.5.0
 
 - Add **iPhone over Tailscale** in Settings, an experimental option for Wi-Fi that keeps devices apart, such as apartment or campus networks. Save your iPhone's Tailscale address, connect by USB once and choose **Switch to Wi-Fi**; Wraith then tries Tailscale first and ordinary Wi-Fi second. **The iPhone must be on Wi-Fi: cellular alone doesn't work.** Nothing changes unless you save an address. Tested on a real iPhone from Windows; not yet tested from Mac or Linux, or with the iPhone on a different Wi-Fi network from the computer. Based on [rustybubble's pull request to Ghost](https://github.com/Blueturboguy07/ghost-location/pull/5).
