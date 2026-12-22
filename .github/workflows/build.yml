@@ -6,13 +6,24 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Which installers to build
+        type: choice
+        options: [windows-intel-mac-linux, apple-chip-mac]
+        default: windows-intel-mac-linux
   workflow_call:
+    inputs:
+      target:
+        type: string
+        default: windows-intel-mac-linux
 
 permissions:
   contents: read
 
 concurrency:
-  group: native-build-${{ github.workflow }}-${{ github.ref }}
+  # The target keeps release.yml's two calls from cancelling each other.
+  group: native-build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: true
 
 jobs:
@@ -23,21 +34,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2025
-            platform: win32
-            arch: x64
-          # Left out while GitHub has no free Apple chip machines (December 2026). When this
-          # returns, restore its download names in README.md and SETUP.md.
-          # - runner: macos-15
-          #   platform: darwin
-          #   arch: arm64
-          - runner: macos-15-intel
-            platform: darwin
-            arch: x64
-          - runner: ubuntu-24.04
-            platform: linux
-            arch: x64
+        # GitHub is short of Apple chip machines (December 2026) and cancels a job that waits 15
+        # minutes for one, so that build runs only when asked for and never blocks the others.
+        include: >-
+          ${{ fromJSON(inputs.target == 'apple-chip-mac' && '[
+            {"runner": "macos-15", "platform": "darwin", "arch": "arm64"}
+          ]' || '[
+            {"runner": "windows-2025", "platform": "win32", "arch": "x64"},
+            {"runner": "macos-15-intel", "platform": "darwin", "arch": "x64"},
+            {"runner": "ubuntu-24.04", "platform": "linux", "arch": "x64"}
+          ]') }}
     env:
       WRAITH_TARGET_PLATFORM: ${{ matrix.platform }}
       WRAITH_TARGET_ARCH: ${{ matrix.arch }}

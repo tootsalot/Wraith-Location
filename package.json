@@ -1,6 +1,6 @@
 {
   "name": "wraith",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "Choose a place. Set your phone's location over USB or Wi-Fi.",
   "author": "Tootsalot",
@@ -24,13 +24,18 @@
   },
   "devDependencies": {
     "@fontsource-variable/geologica": "5.3.0",
-    "electron": "44.7.0",
-    "electron-builder": "26.15.3",
+    "electron": "44.13.3",
+    "electron-builder": "26.18.0",
     "io.appium.settings": "8.0.9",
     "leaflet": "1.9.4",
     "lucide": "^0.577.0",
     "playwright": "1.62.1",
-    "vite": "8.3.0"
+    "vite": "8.4.5"
+  },
+  "overrides": {
+    "tar": "8.1.12",
+    "minimatch@^9": "11.0.21",
+    "minimatch@^10": "11.0.21"
   },
   "build": {
     "appId": "io.github.tootsalot.wraith",

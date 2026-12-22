@@ -204,8 +204,8 @@ export class IosAdapter {
     const found = devices.find(item => item.id === device.id && item.connection === 'wifi');
     const wireless = found?.state === 'ready' ? found : null;
     if (!wireless && tailscale.tailscale) {
-      if (!enabled?.tailscale) throw new Error('This iPhone helper is older than Wraith and cannot use Tailscale. Run npm run runtime:ios, then restart Wraith.');
-      throw new Error(enabled.tailscale.error ? `Your iPhone could not be set up for Tailscale: ${enabled.tailscale.error}` : found?.detail || 'Your iPhone is not reachable through Tailscale yet.');
+      if (!enabled?.tailscale) throw new Error('This iPhone helper is older than Wraith and cannot use Tailscale or Meshnet. Run npm run runtime:ios, then restart Wraith.');
+      throw new Error(enabled.tailscale.error ? `Your iPhone could not be set up for Tailscale or Meshnet: ${enabled.tailscale.error}` : found?.detail || 'Your iPhone is not reachable at its Tailscale or Meshnet address yet.');
     }
     if (!wireless) throw new Error('Your iPhone is not reachable on Wi-Fi yet. Keep it unlocked on the same network, then try again.');
     return wireless;
@@ -226,7 +226,7 @@ export class IosAdapter {
       acknowledged: false, refreshCount: 0 };
     this.target = target;
     try {
-      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, reconnecting ? (params.tailscale ? 45000 : 20000) : 60000);
+      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, method === 'update' && params.connection === 'wifi' ? 45000 : reconnecting ? (params.tailscale ? 45000 : 20000) : 60000);
       if (result?.applied !== true) throw new Error('The iPhone did not acknowledge the location update.');
       if (target.endError) throw new Error(target.endError);
       if (this.target === target && !this.disposing) {

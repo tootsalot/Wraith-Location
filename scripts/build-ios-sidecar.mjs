@@ -37,6 +37,9 @@ run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name'
   '--collect-data', 'developer_disk_image', '--collect-data', 'pytun_pmd3',
   '--hidden-import', 'pymobiledevice3.osu.posix_util',
   '--hidden-import', 'pymobiledevice3.osu.win_util',
+  // jedi is tab completion for a Python shell Wraith never opens. IPython runs without it,
+  // and its 5,500 small files made the Windows installer slow.
+  '--exclude-module', 'jedi', '--exclude-module', 'parso',
   'sidecar/ios_bridge.py'],
   { env: { ...process.env, PYINSTALLER_CONFIG_DIR: path.join(root, 'sidecar', 'build', 'cache') } });
 const executable = path.join(dist, 'wraith-ios', process.platform === 'win32' ? 'wraith-ios.exe' : 'wraith-ios');

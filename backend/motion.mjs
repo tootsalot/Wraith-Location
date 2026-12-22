@@ -298,6 +298,9 @@ const ROLL_ACCEL = 2.2, ROTATE_MPS = 75, CLIMB_MPS = 130, CLIMB_ACCEL = 0.6, CRU
 const APPROACH_MPS = 72, DESCENT_DECEL = 0.15, ROLLOUT_METERS = 1300, BRAKE_DECEL = 2;
 // Aircraft stay near 250 knots low down, then slow again while lining up with the runway.
 const CLIMB_OUT_METERS = 35000, APPROACH_METERS = 90000, FINAL_METERS = 45000, FINAL_MPS = 95;
+// Altitude only describes the flight to phones that can report it; it never changes speed or timing.
+// About 35,000 ft, climbing 78 m and descending 52 m (3 degrees) per kilometre.
+const CRUISE_ALTITUDE_METERS = 10700, CLIMB_GRADIENT = 0.078, DESCENT_GRADIENT = 0.052;
 const FLIGHT_STEP = 0.25, TABLE_STEP = 1;
 
 export const FLIGHT_PHASES = Object.freeze({
@@ -414,6 +417,15 @@ export class FlightMotion {
       else if (next >= leg.to - 0.3 && leg.to < total) next = leg.to;
     }
     this.distance = Math.min(total, next);
+  }
+  // Approximate height above sea level in the air. Null on the ground, where the airport's
+  // elevation is unknown, and with constant speed, which has no climb or descent.
+  altitudeMeters() {
+    if (!this.realistic || !this.airborne || this.done) return null;
+    const leg = this.legAt(this.distance), d = this.distance;
+    if (d >= leg.touchdown) return null;
+    const liftoff = leg.taxiOut + ROTATE_MPS ** 2 / (2 * ROLL_ACCEL);
+    return Math.max(0, Math.min(CRUISE_ALTITUDE_METERS, (d - liftoff) * CLIMB_GRADIENT, (leg.touchdown - d) * DESCENT_GRADIENT));
   }
   updateNoise(h) {
     this.factor = Math.min(1.03, Math.max(0.97, this.factor + 0.02 * (1 - this.factor) * h + 0.004 * Math.sqrt(h) * this.gaussian()));

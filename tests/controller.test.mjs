@@ -326,6 +326,27 @@ test('recent iPhone refresh acknowledgements outweigh temporary discovery misses
   await c.scanDevices();
   assert.equal(c.state.session.status, 'waiting');
 });
+test('an iPhone dozing on Wi-Fi is reported as quiet, then recovers or ends', async () => {
+  const iosPhone = { ...phone, id: 'ios:PHONE123456', serial: 'PHONE123456', platform: 'ios', connection: 'wifi' };
+  let devices = [iosPhone], timestamp = Date.parse('2026-09-13T12:00:00Z');
+  const data = { ...defaults(), preferences: { ...defaults().preferences, connection: 'wifi' } };
+  const store = { load: async () => structuredClone(data), save: async () => {} };
+  const adapter = { status: async () => ({ available: true }), list: async () => devices, set: async () => ({}), clear: async () => {}, dispose: async () => {} };
+  const c = new Controller({ adapters: { ios: adapter }, store, now: () => timestamp }); await c.init();
+  await c.applyLocation({ ...point, deviceId: iosPhone.id });
+  devices = [];
+  timestamp += 12_000;
+  await c.scanDevices(); await c.scanDevices();
+  assert.equal(c.state.session.status, 'active');
+  assert.match(c.state.session.message, /stopped answering.*may be asleep/);
+  c.locationRefreshed({ deviceId: iosPhone.id, sessionId: c.state.session.id, latitude: 0, longitude: 0, refreshedAt: new Date(timestamp).toISOString(), refreshCount: 2 });
+  await c.scanDevices();
+  assert.match(c.state.session.message, /answering over Wi-Fi again/);
+  timestamp += 36_000;
+  await c.scanDevices();
+  assert.equal(c.state.session.status, 'waiting');
+  assert.match(c.state.session.message, /Waiting to reconnect/);
+});
 test('sleep pauses recovery and wake reconnects the same live phone', async () => {
   const { c, calls } = await fixture(); await c.applyLocation(point); calls.length = 0;
   await c.suspend(); await c.scanDevices(); assert.ok(!calls.includes('set'));
@@ -512,7 +533,7 @@ test('a Tailscale address belongs to one USB iPhone, is validated, persists and 
   const {c, adapter, store, setDevices} = await fixture();
   c.adapters.ios = {status: async () => ({available: true}), list: async () => []};
   const iphone = {...phone, id: 'ios:00008030-0000000000000001', serial: '00008030-0000000000000001', platform: 'ios', name: 'Test iPhone', osVersion: '27.0'};
-  for (const bad of ['192.168.1.20', '100.128.0.1', 'phone.tail1234.ts.net', '100.64.0.2:49152', 7]) await assert.rejects(c.setTailscaleAddress(bad), /Tailscale address/);
+  for (const bad of ['192.168.1.20', '100.128.0.1', 'phone.tail1234.ts.net', '100.64.0.2:49152', 7]) await assert.rejects(c.setTailscaleAddress(bad), /Tailscale or Meshnet address/);
   await assert.rejects(c.setTailscaleAddress('100.64.0.2'), /by USB first/);
   assert.equal(c.state.preferences.tailscale, null);
   setDevices([iphone]); adapter.list = async () => [iphone]; await c.scanDevices();

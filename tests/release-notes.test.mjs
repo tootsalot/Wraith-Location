@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {changelogSection, checkTag, releaseNotes} from '../scripts/release-notes.mjs';
+import {addDownloads, changelogSection, checkTag, releaseNotes} from '../scripts/release-notes.mjs';
 
 const changelog = '# Changelog\n\n## 0.3.0\n\n- Add wander mode.\n- Add drift.\n\n## 0.2.1\n\n- Fix themes.\n';
 
@@ -49,4 +49,14 @@ test('notes list only the platforms that were built and flag untested ones', () 
 
   const macOnly = releaseNotes({version: '0.3.0', section: '- x', assets: ['Wraith-0.3.0-mac-x64.dmg']});
   assert.match(macOnly, /\*\*Mac builds are untested on real phones\.\*\*/);
+});
+
+test('a late installer is added to edited notes once, in its usual place', () => {
+  const late = ['SHA256SUMS.txt', 'Wraith-0.3.0-mac-arm64.dmg'];
+  const others = ['Wraith-0.3.0-mac-x64.dmg', 'Wraith-0.3.0-win-x64.exe'];
+  const edited = releaseNotes({version: '0.3.0', section: '- Edited by hand.', assets: others});
+  const added = addDownloads(edited.replaceAll('\n', '\r\n'), late);
+  assert.equal(added, releaseNotes({version: '0.3.0', section: '- Edited by hand.', assets: [...others, ...late]}));
+  assert.equal(addDownloads(added, late), added);
+  assert.throws(() => addDownloads('Rewritten without a table.', late), /no download table/);
 });

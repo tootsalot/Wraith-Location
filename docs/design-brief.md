@@ -1,6 +1,6 @@
 # Wraith design brief
 
-Status: version 0.5.1. See `validation.md` for what has been checked and
+Status: version 0.5.2. See `validation.md` for what has been checked and
 `hardware-test-matrix.md` for real-device results.
 
 ## Product
@@ -20,6 +20,9 @@ Android phone's location from a computer, over USB or Wi-Fi.
   be turned off for exact constant speed.
 - After arrival the phone holds the destination and route editing unlocks without
   restoring real GPS.
+- USB and Wi-Fi switch in either direction without a restore. For Wi-Fi that keeps devices apart, a
+  saved Tailscale or Nord Meshnet address is tried first (experimental). The address is used only
+  through the network adapter Tailscale or Meshnet adds, and an iPhone must be on Wi-Fi.
 - Saved places and routes (full geometry) are local; GPX imports and exports.
 
 ## Architecture
@@ -31,8 +34,9 @@ status. Device control stays in the main process, isolated from remote map and s
   stdio protocol. It reasserts the location every second and awaits each DVT acknowledgement.
   Initial target is iOS 17.4+.
 - **Android:** bundled ADB and unmodified Appium Settings, installed and configured only by the
-  explicit Prepare action. The helper emits mock fixes every two seconds; the desktop reads
-  back its coordinates.
+  explicit Prepare action. The helper emits mock fixes every two seconds, with speed, direction,
+  accuracy and, in flight, an approximate altitude; the desktop reads back its coordinates. iPhones
+  accept only latitude and longitude.
 - **Routing:** the public FOSSGIS Valhalla service plans the path and supplies posted limits,
   road speeds and traffic signals; OSRM is the fallback. Planning happens only on an explicit
   Plan; playback is local.
@@ -66,7 +70,7 @@ status. Device control stays in the main process, isolated from remote map and s
 
 ## Known constraints
 
-- The Android helper can keep supplying its last coordinates after disconnect.
+- The Android helper can keep supplying its last coordinates and speed after disconnect.
 - A disconnected iPhone cannot receive a clear command; Wraith shows the state as unverified
   rather than restored.
 - Acknowledgements and readbacks are not proof of what a phone app displays.

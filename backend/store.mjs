@@ -20,6 +20,8 @@ export const defaults = () => ({
     travelGuardrails: true,
     dismissedWifiPrompts: [],
     tailscale: null,
+    androidTailscale: null,
+    androidWifi: null,
   }
 });
 

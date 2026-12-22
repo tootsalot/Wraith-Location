@@ -7,7 +7,7 @@ connection-disconnected event implementations.
 
 ## Build
 
-Use Python 3.12 on a native Windows x64, macOS Intel, or macOS Apple Silicon host:
+Use Python 3.12 or 3.13 on a native Windows x64, macOS Intel, macOS Apple Silicon or Linux x64 host:
 
 ```sh
 # Optional when python3 / python is not the intended interpreter:
@@ -34,27 +34,33 @@ to the Electron packaging workflow.
   documents installing iTunes from the Microsoft Store.
 - First preparation may download/cache the personalized developer image and
   request a device-specific ticket from Apple. It does not install a phone app,
-  change the phone passcode, enable Wi-Fi, or enable Developer Mode silently.
-- No Wi-Fi discovery or fallback is allowed. Every lockdown connection sets
-  `connection_type="USB"` and the exact selected UDID. Services inherit that
+  change the phone passcode, or enable Developer Mode. Wi-Fi access is turned on only by
+  **Switch to Wi-Fi**.
+- With **USB** chosen, no Wi-Fi discovery or fallback is allowed. Every USB lockdown connection
+  sets `connection_type="USB"` and the exact selected UDID. Services inherit that
   connection type. The pinned userspace tunnel's provider factory is narrowed to
   the same behavior because its upstream default omits the connection type.
   Review this small private-API override when upgrading pymobiledevice3.
+- With **Wi-Fi** chosen, a saved Tailscale or Nord Meshnet address is tried first, then the local
+  network. The saved address is used only through a VPN tunnel: some ordinary networks hand out
+  addresses in the same range, and nothing there proves which device answers.
 
 ## Protocol and lifetime
 
 Request: `{"id":1,"method":"set","params":{"udid":"…","latitude":1,"longitude":2}}`.
 Response: `{"id":1,"ok":true,"result":{"applied":true,"latitude":1,"longitude":2}}`.
-Failures return `ok:false,error`. Methods are status/discover/prepare/set/clear/reset/shutdown.
+Failures return `ok:false,error`. Methods are status/discover/enable-wifi/prepare/set/update/clear/reset/shutdown.
 No method defaults to the first device. Location mutations are serialized and one
-tunnel remains alive for the selected phone. Discovery uses independent USB
+tunnel remains alive for the selected phone. Discovery uses independent
 connections and does not hold the lock used by the location-update loop. A DVT disconnect emits
 `{"event":"session-ended","deviceId":"ios:…","error":"…"}`.
 
 Set completes only after the device returns from the DVT set selector. This
 confirms the developer operation, not how a third-party app interprets location.
 For v0.1.1, the bridge reasserts the fixed coordinates on a one-second loop and
-awaits every DVT acknowledgement, with a bounded timeout. Each accepted reply
+awaits every DVT acknowledgement for up to 5 seconds. Once a Wi-Fi session is live it
+waits up to 30 seconds, because a dozing iPhone turns its Wi-Fi off for a while, and it
+asks the phone every minute to stay awake. Each accepted reply
 emits a `location-refreshed` event containing the exact device, session ID,
 target generation, coordinates, acknowledgement time, and update count. This is
 a command-acknowledgement timestamp, not a measured GPS-fix timestamp; the DVT
@@ -62,7 +68,7 @@ selector accepts only latitude and longitude. A new target replaces the old
 target under the same lock as the refresh loop.
 
 The desktop adapter uses fresh acknowledgements as evidence that the selected
-USB phone is still connected, avoiding redundant discovery probes during a
+phone is still connected, avoiding redundant discovery probes during a
 healthy session. The controller also tolerates a transient discovery miss while
 recent iOS acknowledgements continue. Stale or failed acknowledgements still
 lead to recovery; an acknowledgement does not verify a phone app's GPS reading.

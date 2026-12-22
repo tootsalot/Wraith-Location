@@ -2,6 +2,8 @@ name: Release
 
 # Push a vX.Y.Z tag to build every platform and create a draft release.
 # Review and publish the draft on GitHub; nothing is published automatically.
+# The Apple chip Mac installer is added to the draft separately, because GitHub may have no
+# machine for it. If that build is cancelled, "Re-run failed jobs" tries again.
 on:
   push:
     tags: ['v*']
@@ -32,6 +34,12 @@ jobs:
   build:
     needs: check
     uses: ./.github/workflows/build.yml
+
+  build-apple-chip-mac:
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      target: apple-chip-mac
 
   release:
     name: Create draft release
@@ -82,3 +90,43 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Wraith $version" --notes-file notes.md assets/*
           fi
           echo "Draft release ready: $(gh release view "$GITHUB_REF_NAME" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"
+
+  add-apple-chip-mac:
+    name: Add the Apple chip Mac installer
+    needs: [release, build-apple-chip-mac]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.18.0'
+      - name: Download the installer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Wraith-darwin-arm64-${{ github.sha }}
+          path: assets
+      - name: Add it to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "::error::Release $GITHUB_REF_NAME is already published; not changing it. The Apple chip installer is in this run's artifacts."
+            exit 1
+          fi
+          rm -f -- assets/*.zip
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS.txt --output old-sums.txt
+          (cd assets && sha256sum -- *.dmg) > new-sums.txt
+          # Drop any earlier line for the same file, so a re-run doesn't list it twice.
+          { grep -v -- '-mac-arm64\.dmg$' old-sums.txt; cat new-sums.txt; } > assets/SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+          # Add a row to the draft's current notes, which may have been edited by hand.
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > current.md
+          node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --assets assets --add-to current.md --out notes.md
+          gh release edit "$GITHUB_REF_NAME" --notes-file notes.md

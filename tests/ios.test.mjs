@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { PassThrough, Writable } from 'node:stream';
 import { IosAdapter } from '../backend/ios.mjs';
 
@@ -254,6 +255,17 @@ test('update retargets only the live session, without the reconnect probe that s
   assert.equal(h.adapter.activeTarget.latitude, 3);
 });
 
+test('a Wi-Fi update allows longer than the helper waits for a dozing phone', async () => {
+  const h = harness(); let allowed;
+  h.adapter.connection = 'wifi';
+  const wireless = { ...device, connection: 'wifi' };
+  h.adapter.request = async (method, params, timeout) => { allowed = timeout; return { applied: true }; };
+  await h.adapter.set(wireless, { latitude: 1, longitude: 2, sessionId: 'live' });
+  await h.adapter.update(wireless, { latitude: 3, longitude: 4, sessionId: 'live' });
+  const helper = readFileSync(new URL('../sidecar/ios_bridge.py', import.meta.url), 'utf8');
+  assert.ok(allowed > Number(helper.match(/^WIFI_ACK_TIMEOUT = ([\d.]+)/m)[1]) * 1000 + 8000, 'the helper needs time to close the session itself');
+});
+
 test('failed upstream reset terminates and detaches sidecar so reconnect uses a fresh process', async () => {
   const h = harness();
   const status = h.adapter.status();
@@ -433,7 +445,7 @@ test('a saved Tailscale address goes only with Wi-Fi requests and setup for its 
 test('a failed Tailscale switch explains itself and keeps the helper and its live USB location', async () => {
   for (const [enabled, found, message] of [
     [{enabled: true, tailscale: {paired: true}}, [{...device, connection: 'wifi', state: 'offline', detail: 'Tailscale is not connected on this computer.'}], /not connected on this computer/],
-    [{enabled: true, tailscale: {paired: false, error: 'Unlock the iPhone.'}}, [], /could not be set up for Tailscale: Unlock/],
+    [{enabled: true, tailscale: {paired: false, error: 'Unlock the iPhone.'}}, [], /could not be set up for Tailscale or Meshnet: Unlock/],
     [{enabled: true}, [], /helper is older than Wraith/],
   ]) {
     const ended = []; const h = harness(event => ended.push(event)); h.adapter.tailscale = tailscale;

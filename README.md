@@ -6,30 +6,33 @@ with iPhone and Android, over a USB cable or Wi-Fi, on Windows, macOS and Linux.
 
 ![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 32 mph in a 30 zone](docs/images/wraith-route-dark.png)
 
-**[Download Wraith 0.5.1](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
+**[Download Wraith 0.5.2](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
 
 Wraith is free software under the GNU GPL v3 or later.
 
 ## Install
 
-**Windows 10 or 11 (64-bit):** download `Wraith-0.5.1-win-x64.exe` from the
+**Windows 10 or 11 (64-bit):** download `Wraith-0.5.2-win-x64.exe` from the
 [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest) and run it. The
 installer isn't code-signed yet, so Windows SmartScreen may warn you; choose
 **More info → Run anyway** if you trust the download. Each release lists a SHA-256
 checksum you can compare against.
 
-**macOS:** download `Wraith-0.5.1-mac-x64.dmg` for an Intel Mac. 0.5.1 has no installer for
-Macs with an Apple chip yet; use `Wraith-0.3.2-mac-arm64.dmg` from
-[Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2) for now.
+**macOS:** download `Wraith-0.5.2-mac-x64.dmg` for an Intel Mac. For a Mac with an Apple
+chip, download the file ending in `mac-arm64.dmg`. GitHub is short of the machines that
+build it, so 0.5.0 and 0.5.1 don't have one and a new release may get it late; if the latest
+release doesn't list it, use `Wraith-0.3.2-mac-arm64.dmg` from
+[Wraith 0.3.2](https://github.com/tootsalot/Wraith-Location/releases/tag/v0.3.2).
 Neither is signed or notarized; if macOS blocks it, use **System Settings → Privacy &
 Security → Open Anyway**.
 
-**Linux (64-bit):** install `Wraith-0.5.1-linux-amd64.deb` on Ubuntu or Debian, or run
-`Wraith-0.5.1-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
+**Linux (64-bit):** install `Wraith-0.5.2-linux-amd64.deb` on Ubuntu or Debian, or run
+`Wraith-0.5.2-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
 for details.
 
-Mac and Linux builds are new in 0.3.0 and untested on real phones. Please
+Linux builds are untested on real phones, and so are Mac builds since 0.1.5. No Android phone
+has been tested yet from any computer. Please
 [open an issue](https://github.com/tootsalot/Wraith-Location/issues) with what works.
 
 The app includes everything it needs to talk to phones. You don't need Python,
@@ -45,7 +48,7 @@ bottom of the map shows when the phone last acknowledged it, and **Restore real
 location** hands the phone back its real GPS.
 
 A held place drifts slowly by a few metres around its exact spot, like real GPS on a
-phone that isn't moving. Choose **Off**, **Subtle** (the default, about 2–3 m) or
+phone that isn't moving. Choose **Off**, **Subtle** (the default, about 2 to 3 m) or
 **Normal** (about 5 m) under **Natural drift** in Settings. A route's destination
 drifts the same way after you arrive.
 
@@ -86,7 +89,10 @@ Stops must be at least 20 km apart. Put each stop on the airport itself (search 
 it, then **Add selected pin**), since apps that guess you are flying may look for
 time spent at an airport. On an iPhone, Wraith can send only latitude and longitude:
 apps work out your speed from how far you move, and the phone's altitude, motion
-sensors and its own flag for simulated locations stay as they are. Wraith can't
+sensors and its own flag for simulated locations stay as they are. An Android phone also
+gets your speed, direction and accuracy, plus an approximate altitude in the air (none on the
+ground, where Wraith doesn't know the elevation). Android still marks the location as
+simulated, and this hasn't been tested on a real Android phone yet. Wraith can't
 promise how any app labels the trip.
 
 ### Travel guardrails
@@ -143,8 +149,12 @@ After a working USB session, Wraith offers to switch the phone to Wi-Fi, and you
 switch back to USB whenever the cable is connected. Neither needs a restore: the current
 place carries over and a running route continues. Android 11 and later can also
 pair without a cable. If your Wi-Fi keeps devices apart, an iPhone can connect through
-[Tailscale](SETUP.md#iphone-over-tailscale-experimental) instead (experimental). The iPhone still has to be on
-Wi-Fi; cellular alone doesn't work. See the [Wi-Fi guide](SETUP.md#connect-over-the-same-wi-fi-network-017).
+[Tailscale or Nord Meshnet](SETUP.md#iphone-over-tailscale-or-nord-meshnet-experimental) instead (experimental). The iPhone still has to be on
+Wi-Fi; it can't connect on cellular alone. With Nord, your computer only needs Meshnet on, not
+the VPN connected. Turn off **Post-quantum encryption**, **Stay invisible on LAN** and
+**VPN bypass prevention** in the iPhone's NordVPN app first. [Android can use Tailscale too](SETUP.md#android-over-tailscale-experimental), not yet
+tested on a real Android phone. While it holds a location over Wi-Fi, Wraith asks an iPhone to stay awake,
+which uses more of its battery; it held in a first short test on one iPhone from Windows. See the [Wi-Fi guide](SETUP.md#connect-over-the-same-wi-fi-network-017).
 
 ### Notifications
 
@@ -189,7 +199,8 @@ Wraith never removes passcodes or changes Find My.
   another app is using, so check the result in that app.
 - **Disconnects.** If the cable or Wi-Fi drops, Wraith waits and reconnects the same
   phone to the same target while it stays open. Routes pause on a disconnect,
-  sleep or slow updates, and continue when you press **Resume**.
+  sleep or slow updates, and continue when you press **Resume**. An Android phone that
+  disconnects mid-route keeps repeating its last point and speed until it reconnects.
 - **Restoring.** **Restore real location** stops the simulation and cancels any
   automatic reconnect. Quitting restores by default; if that fails, Wraith asks
   before quitting and keeps a record so you can **Retry** or **Restore** next time.
@@ -212,8 +223,12 @@ It contacts these services only:
 | Geoapify, only if you add a key | When you submit a search, or set or save a dropped pin | Your search text or the pin's coordinates, with your key |
 | Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route** for a drive, bike ride or walk, and for each walk in wander mode | Stop coordinates, then the planned path for road data |
 
-If you save an iPhone's Tailscale address, Wraith connects straight to that address on
-your own tailnet. Tailscale is a separate app with its own account and privacy policy.
+While **Wi-Fi** is chosen, Wraith also tries the last local address your Android phone used
+until it finds the phone. That address is saved only on this computer.
+
+If you save a phone's Tailscale or Nord Meshnet address, Wraith connects straight to that
+address on your own private network. Tailscale and NordVPN are separate apps with their own
+accounts and privacy policies.
 
 Planning a flight, playing a route, saved routes and GPX files make no online requests. The public
 Photon, Valhalla and OSRM services are free for reasonable use, with no uptime
@@ -257,13 +272,17 @@ The packaging check refuses to build an app with missing or mismatched phone
 runtimes. Installers are unsigned; a trusted macOS launch and a recognised Windows
 publisher need signing credentials. The GitHub Actions workflow in
 `.github/workflows/build.yml` builds unsigned installers for Windows, Intel Mac and
-Linux as workflow artifacts. The Apple chip Mac build is commented out there for now.
+Linux on every push. The Apple chip Mac build runs only for releases, or when you start
+the workflow by hand and choose **apple-chip-mac**, because GitHub is short of those
+machines and cancels a build that waits 15 minutes for one.
 
 To release, set the version in `package.json`, rename CHANGELOG.md's "Unreleased"
 heading to that version, then push a matching tag (for example `v0.3.0`).
 `.github/workflows/release.yml` builds every target, writes `SHA256SUMS.txt` and
-creates a draft GitHub release with the changelog section. Review the draft, then
-publish it.
+creates a draft GitHub release with the changelog section. The Apple chip Mac installer
+is added to the draft when its build finishes, so it can't hold up the others. If GitHub
+cancels that build, choose **Re-run failed jobs** on the run to try again; do that before
+you publish, because a published release is never changed. Review the draft, then publish it.
 
 ## Tests
 

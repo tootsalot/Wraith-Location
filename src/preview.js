@@ -28,6 +28,7 @@ export function createPreviewBridge() {
       routeSpeeds: { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes: 45, travelGuardrails: true,
       dismissedWifiPrompts: [],
       tailscale: null,
+      androidTailscale: null,
       ...read('wraith.preview.preferences', {}),
     },
     busy: false,

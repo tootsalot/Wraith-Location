@@ -1,17 +1,22 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { place, text, geocoderUrl } from './validation.mjs';
-import { tailscaleAddress } from './network.mjs';
+import { isTailscaleAddress, tailscaleAddress } from './network.mjs';
+import { wifiEndpoint } from './android.mjs';
 import { Router, measurePath, pointAlong, normalizeRoute } from './routing.mjs';
 import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS } from './motion.mjs';
 import { parseGpx, toGpx } from './gpx.mjs';
-import { MPS_PER_MPH, offsetPoint, distanceBetween } from './geo.mjs';
+import { MPS_PER_MPH, offsetPoint, distanceBetween, headingAlong } from './geo.mjs';
 
 const REPLACEABLE_SESSION_STATUSES = new Set(['unknown', 'waiting', 'error']);
 const USABLE_REPLACEMENT_STATES = new Set(['ready', 'setup-required']);
 const NOTIFICATION_TYPES = ['arrived', 'attention', 'autoPaused', 'reconnected'];
 const WANDER_LINGER_SECONDS = [30, 180];
+const TAILSCALE_PREFERENCE = { ios: 'tailscale', android: 'androidTailscale' };
 const connectionName = connection => connection === 'wifi' ? 'Wi-Fi' : 'USB';
+// The iPhone helper waits up to 30 seconds for a phone that dozes on Wi-Fi.
+const IOS_WIFI_GRACE_MS = 35_000;
+const QUIET_MESSAGE = 'Your iPhone has stopped answering over Wi-Fi. It may be asleep. Wraith is still trying, and waking the phone can help.';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class Controller extends EventEmitter {
@@ -40,7 +45,10 @@ export class Controller extends EventEmitter {
     const saved = await this.store.load();
     Object.assign(this.state, saved, { warning: this.store.warning });
     for (const adapter of Object.values(this.adapters)) adapter.connection = this.state.preferences.connection === 'wifi' ? 'wifi' : 'usb';
-    try { this.useTailscale(this.state.preferences.tailscale); } catch { this.useTailscale(null); }
+    for (const platform of Object.keys(TAILSCALE_PREFERENCE)) {
+      try { this.useTailscale(this.state.preferences[TAILSCALE_PREFERENCE[platform]], platform); } catch { this.useTailscale(null, platform); }
+    }
+    this.useAndroidWifi(this.state.preferences.androidWifi);
     if (this.state.session) {
       this.state.session.status = 'unknown';
       this.state.session.id ||= randomUUID();
@@ -82,12 +90,22 @@ export class Controller extends EventEmitter {
   }
   async scanDevices() {
     if (this.closing) return this.snapshot();
+    this.noteQuietPhone();
     if (this.scanning) return this.scanning;
     if (this.state.busy) return this.snapshot();
     this.scanning = this.scan();
     try { await this.scanning; } finally { this.scanning = null; }
     await this.reconnectIfNeeded();
     return this.snapshot();
+  }
+  // Runs on every poll, even while a command waits, so the interface never presents a silent phone as fine.
+  noteQuietPhone() {
+    const current = this.state.session;
+    if (current?.status !== 'active' || current.platform !== 'ios' || current.connection !== 'wifi') return;
+    const quiet = this.now() - Date.parse(current.lastRefreshAt) > 5000;
+    if (quiet === (current.message === QUIET_MESSAGE)) return;
+    current.message = quiet ? QUIET_MESSAGE : 'Your iPhone is answering over Wi-Fi again.';
+    this.notify();
   }
   async scan() {
     const previousDevices = this.state.devices;
@@ -111,7 +129,7 @@ export class Controller extends EventEmitter {
       const misses = (this.deviceMisses.get(active.deviceId) || 0) + 1;
       this.deviceMisses.set(active.deviceId, misses);
       const lastConfirmation = Date.parse(active.lastRefreshAt || '');
-      const graceMs = Math.max(6000, (active.refreshIntervalMs || 1000) * 3);
+      const graceMs = active.platform === 'ios' && active.connection === 'wifi' ? IOS_WIFI_GRACE_MS : Math.max(6000, (active.refreshIntervalMs || 1000) * 3);
       const refreshStillAlive = active.platform === 'ios' && Number.isFinite(lastConfirmation) && this.now() - lastConfirmation <= graceMs;
       // usbmux/ADB enumeration can briefly omit a connected phone. An active
       // iPhone DVT acknowledgement is stronger evidence than a discovery miss.
@@ -135,6 +153,7 @@ export class Controller extends EventEmitter {
       await this.persist();
     }
     await this.discardUnresolvedSessionForDifferentPhone();
+    await this.rememberAndroidWifi();
     this.notify(); return this.snapshot();
   }
   async discardUnresolvedSessionForDifferentPhone() {
@@ -222,26 +241,47 @@ export class Controller extends EventEmitter {
     await this.reconnectIfNeeded();
     return this.snapshot();
   }
-  useTailscale(value) {
-    const next = value ? { host: tailscaleAddress(value.host), serial: text(value.serial, '', 80), name: text(value.name, 'iPhone', 120), osVersion: text(value.osVersion, '', 40) } : null;
-    if (next && !/^[A-Za-z0-9-]{8,80}$/.test(next.serial)) throw new Error('Connect the iPhone by USB first, so Wraith knows which phone this address belongs to.');
-    this.state.preferences.tailscale = next;
-    if (this.adapters.ios) this.adapters.ios.tailscale = next;
+  useTailscale(value, platform = 'ios') {
+    const phone = platform === 'ios' ? 'iPhone' : 'Android phone';
+    const next = value ? { host: tailscaleAddress(value.host), serial: text(value.serial, '', 256), name: text(value.name, phone, 120), osVersion: text(value.osVersion, '', 40) } : null;
+    if (next && platform === 'android' && next.host.includes(':')) throw new Error('Enter the Android phone\'s Tailscale address that starts with 100.');
+    if (next && !(platform === 'ios' ? /^[A-Za-z0-9-]{8,80}$/ : /^[A-Za-z0-9][A-Za-z0-9._-]*$/).test(next.serial)) throw new Error(`Connect the ${phone} by USB first, so Wraith knows which phone this address belongs to.`);
+    this.state.preferences[TAILSCALE_PREFERENCE[platform]] = next;
+    if (this.adapters[platform]) this.adapters[platform].tailscale = next;
+  }
+  // The last Android phone used over Wi-Fi, so it can be found again like an iPhone.
+  // Tailscale addresses are left out: those are only used while saved in Settings.
+  useAndroidWifi(value) {
+    let next = null;
+    try { if (value && typeof value.serial === 'string' && value.serial) next = { endpoint: wifiEndpoint(value.endpoint), serial: text(value.serial, '', 256) }; } catch { /* Not an address Wraith can use. */ }
+    if (next && isTailscaleAddress(next.endpoint.split(':')[0])) next = null;
+    this.state.preferences.androidWifi = next;
+    if (this.adapters.android) this.adapters.android.lastWifi = next;
+  }
+  async rememberAndroidWifi() {
+    const phones = this.state.devices.filter(device => device.platform === 'android' && device.connection === 'wifi' && device.state === 'ready' && device.hardwareId);
+    const phone = phones.find(device => device.id === this.state.session?.deviceId) || phones[0], saved = this.state.preferences.androidWifi;
+    if (!phone || (saved?.endpoint === phone.serial && saved.serial === phone.hardwareId)) return;
+    // Paired phones can appear under a discovery name instead of an address; ADB finds those itself.
+    if (!/^[\d.]+:\d+$/.test(phone.serial) || isTailscaleAddress(phone.serial.split(':')[0])) return;
+    this.useAndroidWifi({ endpoint: phone.serial, serial: phone.hardwareId });
+    try { await this.persist(); } catch { this.state.warning = 'Could not save the phone\'s Wi-Fi address.'; }
   }
   // Saving an address contacts nothing. Switch to Wi-Fi over USB does the pairing.
-  async setTailscaleAddress(value) {
+  async setTailscaleAddress(value, platform = 'ios') {
+    if (!Object.hasOwn(TAILSCALE_PREFERENCE, platform)) throw new Error('Choose iPhone or Android.');
     const host = value == null || value === '' ? null : tailscaleAddress(value);
     return this.exclusive(async () => {
-      const session = this.state.session, previous = this.state.preferences.tailscale;
-      if (session?.platform === 'ios' && session.connection === 'wifi') throw new Error('Restore the current phone location before changing the Tailscale address.');
+      const session = this.state.session, previous = this.state.preferences[TAILSCALE_PREFERENCE[platform]];
+      if (session?.platform === platform && session.connection === 'wifi') throw new Error('Restore the current phone location before changing its Tailscale or Meshnet address.');
       let next = null;
       if (host) {
-        const phones = this.state.devices.filter(device => device.platform === 'ios' && device.connection === 'usb' && device.state === 'ready');
-        if (phones.length > 1) throw new Error('Connect only the iPhone this address belongs to.');
+        const phones = this.state.devices.filter(device => device.platform === platform && device.connection === 'usb' && device.state === 'ready');
+        if (phones.length > 1) throw new Error('Connect only the phone this address belongs to.');
         next = { ...(phones[0] || previous || {}), host };
       }
-      this.useTailscale(next);
-      try { await this.persist(); } catch (error) { this.useTailscale(previous); throw error; }
+      this.useTailscale(next, platform);
+      try { await this.persist(); } catch (error) { this.useTailscale(previous, platform); throw error; }
     });
   }
   switchToWifi(id) { return this.switchConnection(id, 'wifi'); }
@@ -591,6 +631,7 @@ export class Controller extends EventEmitter {
   async pauseRoute() {
     this.pauseRouteMotion(); this.notify();
     if (this.routeUpdate) await this.routeUpdate;
+    await this.sendStandstill();
     await this.persist(); this.notify(); return this.snapshot();
   }
   async resumeRoute() {
@@ -616,6 +657,20 @@ export class Controller extends EventEmitter {
       this.routeStepAt = this.clock(); this.scheduleRouteTick();
     });
   }
+  // What an Android phone can report besides coordinates. iPhones accept coordinates only.
+  motionFix(current) {
+    if (current.platform !== 'android') return {};
+    const motion = this.motion, speed = motion && !motion.done ? motion.speed : 0;
+    const altitude = speed ? motion.altitudeMeters?.() ?? null : null;
+    // GPS has no direction for a phone that isn't moving.
+    return { speed, bearing: speed > 0.3 ? headingAlong(this.routePath, motion.distance) : null, altitude, accuracy: 5 };
+  }
+  // The Android helper repeats its last fix, so a route that stops must also stop reporting a speed.
+  async sendStandstill() {
+    const current = this.state.session;
+    if (current?.platform !== 'android' || current.status !== 'active' || this.state.route?.status !== 'paused' || this.state.busy || this.closing || this.suspended) return;
+    await this.sendHeldPoint(current, { latitude: current.latitude, longitude: current.longitude });
+  }
   scheduleRouteTick(delay = 1000) {
     clearTimeout(this.routeTimer);
     if (this.state.route?.status !== 'running' || this.closing) return;
@@ -639,6 +694,7 @@ export class Controller extends EventEmitter {
       this.notify(); return;
     }
     this.routeStepAt = started;
+    let slow = false;
     const operation = async () => {
       try {
         const device = this.device(current.deviceId);
@@ -657,8 +713,8 @@ export class Controller extends EventEmitter {
         // it never advances the route while transport state is uncertain.
         Object.assign(current, point);
         route.point = point;
-        const adapter = this.adapters[device.platform];
-        const result = await (adapter.update ? adapter.update(device, { ...point, sessionId: current.id }) : adapter.set(device, { ...point, sessionId: current.id }));
+        const adapter = this.adapters[device.platform], fix = this.motionFix(current);
+        const result = await (adapter.update ? adapter.update(device, { ...point, ...fix, sessionId: current.id }) : adapter.set(device, { ...point, sessionId: current.id }));
         if (this.state.session !== current || current.status !== 'active' || this.closing) return;
         current.lastRefreshAt = result?.refreshedAt || new Date(this.now()).toISOString();
         current.refreshCount = (current.refreshCount || 0) + 1;
@@ -671,6 +727,7 @@ export class Controller extends EventEmitter {
           await this.persist();
           this.alert('arrived', 'Route arrived', `Your phone reached ${this.plannedRoute?.waypoints?.at(-1)?.label || 'the destination'} and is holding it there.`);
         } else if (this.clock() - started >= 1000) {
+          slow = true;
           this.pauseRouteMotion('Location updates are taking longer than a second. Check the connection, then resume.');
           this.alert('autoPaused', 'Route paused', 'Location updates are taking longer than a second, so Wraith paused the route.');
           await this.persist();
@@ -682,6 +739,7 @@ export class Controller extends EventEmitter {
     };
     this.routeUpdate = operation();
     try { await this.routeUpdate; } finally { this.routeUpdate = null; }
+    if (slow) await this.sendStandstill();
     if (route.status === 'completed') this.startDrift(current);
     this.scheduleRouteTick(Math.max(1, 1000 - (this.clock() - started)));
   }
@@ -727,7 +785,9 @@ export class Controller extends EventEmitter {
         const device = this.device(current.deviceId);
         Object.assign(current, point);
         const adapter = this.adapters[device.platform];
-        const result = await (adapter.update ? adapter.update(device, { ...point, sessionId: current.id }) : adapter.set(device, { ...point, sessionId: current.id }));
+        // About two thirds of the drifting points fall within 1.5 times its spread.
+        const fix = current.platform === 'android' ? { speed: 0, accuracy: Math.max(5, 1.5 * (this.drift?.sigma || 0)) } : {};
+        const result = await (adapter.update ? adapter.update(device, { ...point, ...fix, sessionId: current.id }) : adapter.set(device, { ...point, sessionId: current.id }));
         if (this.state.session !== current || current.status !== 'active' || !stillWanted()) return;
         current.lastRefreshAt = result?.refreshedAt || new Date(this.now()).toISOString();
         current.refreshCount = (current.refreshCount || 0) + 1;

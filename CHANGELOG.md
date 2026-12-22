@@ -1,8 +1,23 @@
 # Changelog
 
+## 0.5.2
+
+- Hold a location on an iPhone over Wi-Fi while its screen is off. On battery, a locked iPhone soon turns its Wi-Fi off to save power, which ended the connection. Wraith now asks the iPhone to stay awake for as long as it holds a location over Wi-Fi. The screen should still lock, but the battery will drain faster. Wraith also waits 30 seconds instead of 5 for a phone that goes quiet, and says so in the window. If the phone stays quiet for longer, Wraith reconnects when it answers, as before. In a first short test on one iPhone from Windows, the phone still went quiet at least once with its screen off, but the connection held.
+- Say why a switch between USB and Wi-Fi failed. The message used to appear behind the open window, so a failed switch looked like it was still checking. It now shows on top and stays in the window until you try again.
+- Cover **Nord Meshnet** as well as Tailscale in Settings, messages and the setup guide, so you can keep NordVPN on an iPhone while Wraith uses Wi-Fi. The computer only needs Meshnet on, not the VPN connected. Save the iPhone's Meshnet address, keep Tailscale off, and turn off **Post-quantum encryption**, **Stay invisible on LAN** and **VPN bypass prevention** in the iPhone's NordVPN app. Tried on one iPhone from Windows. The iPhone must be on Wi-Fi to connect. In one test, a connection started on Wi-Fi kept working after the phone switched to cellular, but how long that lasts isn't known yet.
+- Use a saved iPhone address only through Tailscale's or Meshnet's own network adapter, or on Mac and Linux a VPN-type one. Some networks, such as apartment Wi-Fi, hand out addresses in the same range, so Wraith could take one of those for Tailscale or Meshnet and contact someone else's device.
+- Stop sooner, with a reason, when an iPhone answers at its saved address but its developer services don't. Wraith used to wait up to 45 seconds for them and then report only a timeout.
+- Give Android phones more than coordinates. Routes, wandering and flights now also send your speed and direction of travel, flights send an approximate altitude while in the air, and a held place reports that it is standing still. Accuracy follows the **Natural drift** setting. Pausing a route tells the phone it has stopped. iPhones accept only coordinates, so nothing changes there. Not yet tested on a real Android phone.
+- Find an Android phone again over Wi-Fi by itself. Wraith remembers the last address your phone used and retries it every 15 seconds while **Wi-Fi** is chosen, so a dropped connection or a restarted computer no longer means entering the address again. If another phone answers there, Wraith disconnects and stops asking. Not yet tested on a real Android phone.
+- Add Android to **Phone over Tailscale or Nord Meshnet** in Settings (experimental), for Wi-Fi that keeps devices apart. Save the phone's Tailscale address, connect by USB and choose **Switch to Wi-Fi**. Wraith uses that address only through the same kind of adapter as for an iPhone. If it doesn't answer, Wraith tries ordinary Wi-Fi. Not yet tested on a real Android phone, over Tailscale or Meshnet.
+- Fix held places on Android phones without Google Play Services possibly being marked as disconnected when natural drift moved less than a metre. Not yet tested on a real Android phone.
+- Make installing, updating and uninstalling Wraith faster, most of all on Windows. The iPhone support included about 5,500 small files from jedi, a code completion library Wraith never uses. Leaving it out cuts the Windows app from about 7,170 files to 1,620.
+- Build the installer for Macs with an Apple chip again. GitHub is short of machines for it, so it is now built separately and can join a release later than the other installers instead of holding them up. Not yet tested on a real Mac.
+- Update Electron to 44.13.3, and the build tools, for their security fixes.
+
 ## 0.5.1
 
-- Switch between USB and Wi-Fi in either direction without restoring your real location first. The new connection takes over the location before the old one closes, so an iPhone should no longer drop back to its real location while the switch to Wi-Fi is under way. A running route pauses during the switch and carries on from the same point. If the new connection fails, the old one keeps holding the location. Not yet tested on a real phone.
+- Switch between USB and Wi-Fi in either direction without restoring your real location first. The new connection takes over the location before the old one closes, so an iPhone should no longer drop back to its real location while the switch to Wi-Fi is under way. A running route pauses during the switch and carries on from the same point. If the new connection fails, the old one keeps holding the location. Tried on a real iPhone from Windows with no visible jump; not yet tested on Android, or from Mac or Linux.
 - Pick up a phone on the other connection after a cable is unplugged or Wi-Fi drops. Choosing USB or Wi-Fi used to be blocked until you restored, which a disconnected phone couldn't do.
 - Show how much of a planned route's time is waiting, such as "Includes about 3 min waiting at lights and crossings". Flights split the total into the gate wait and the time after it, so you can compare the second part with an airline schedule. Flight totals now use the middle of the random gate and runway waits instead of one random pick, so they are usually closer to the real trip.
 - Make flights take about as long as real ones. They were roughly half an hour too short after the gate wait. Planes now wait 10 to 20 minutes in line for takeoff, climb and approach more slowly, and wait 2 to 8 minutes for a free gate after landing. Phoenix to Burbank takes about 1 hr 26 min after the gate wait instead of 1 hr, against about 1 hr 28 min on Southwest's schedule. Not yet tested on a real phone.
@@ -67,7 +82,7 @@
 - Repaint less: icons are re-scanned only when new ones render, and closed dialogs no longer re-render every second.
 - Make the renderer test reliable by showing its window, so screenshots no longer hang.
 - Rename the app to Wraith, with a new icon and app identity.
-- Make traffic-light stops less frequent and shorter: about one red in four, usually 5–15 seconds, fewer reds just after stopping, and one light per junction.
+- Make traffic-light stops less frequent and shorter: about one red in four, usually 5 to 15 seconds, fewer reds just after stopping, and one light per junction.
 - Unlock route planning, saved routes and Fixed location after a route arrives. The phone keeps holding the destination, and **New route from here** starts the next route at the current point.
 - Add Drive, Bike and Walk modes with a per-mode top-speed slider that can change while a route runs.
 - Add realistic motion, on by default: posted speed limits (about 5 mph over for drivers), smooth acceleration and braking, slowing for corners, traffic-light stops, pace variation and correlated GPS drift. Turning it off gives exact constant-speed playback.
@@ -96,7 +111,7 @@
 
 ## 0.1.5
 
-- Plan driving routes through 2–12 ordered map/search stops using OSRM and OpenStreetMap roads.
+- Plan driving routes through 2 to 12 ordered map/search stops using OSRM and OpenStreetMap roads.
 - Move along the full road geometry at 45 mph, sending a coordinate update every second from the Electron main process.
 - Add a route line, moving location dot, distance, remaining time, Pause, Resume, and destination hold.
 - Pause motion on disconnect, sleep, or delayed USB writes. Same-phone reconnect holds the last attempted point until explicit Resume; Restore cancels playback.

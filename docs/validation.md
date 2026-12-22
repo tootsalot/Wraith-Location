@@ -3,6 +3,19 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.5.2 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 225 unit tests pass, including the 40 iPhone helper tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes with a fake phone on Electron 44.13.3, now including a failed switch that explains itself above the open window. |
+| Browser preview | Settings shows the Tailscale and Nord Meshnet notes for iPhone and Android. No page errors. |
+| Refused input | Latitude 999 is refused. Addresses outside the range Tailscale and Meshnet use, such as 192.168.1.20, are refused (covered by unit tests). |
+| iPhone helper | Rebuilt without jedi; its own start-up and encryption checks pass on win32-x64. |
+| Connection check | On a computer whose Ethernet and Wi-Fi use the same address range as Meshnet, only the NordLynx adapter is accepted. |
+| Real phone | Wi-Fi with the screen off: in a first short test from source, an iPhone stopped answering at least once and then answered again, with no reconnect notice user-observed. Over Nord Meshnet, a connection started on Wi-Fi survived the switch to cellular; starting on cellular did not work (December 2026). Nord Meshnet was tried on an iPhone with 0.5.1. Nothing here has been tried on a real Android phone or a Mac. |
+| Release check | `scripts/release-notes.mjs --tag v0.5.2` matches package.json and CHANGELOG.md. |
+
 ## 0.5.1 (Windows x64)
 
 | Check | Result |
@@ -11,7 +24,7 @@ results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 | `npm run test:renderer-session` | Passes with a fake phone, now including the switch from Wi-Fi back to USB. |
 | Flight times | Phoenix to Burbank takes about 1 hr 26 min after the gate wait, against about 1 hr 28 min on Southwest's schedule (simulated). |
 | Failed switches | Simulated tests cover a new connection that fails; the old one keeps holding the location. |
-| Real phone | Not recorded for switching between USB and Wi-Fi, or for the new flight times. |
+| Real phone | Switching between USB and Wi-Fi user-observed on an iPhone with no visible jump, in a development build (December 2026). Not recorded for the new flight times. |
 | Release check | `scripts/release-notes.mjs --tag v0.5.1` matches package.json and CHANGELOG.md. |
 
 ## 0.5.0 (Windows x64)

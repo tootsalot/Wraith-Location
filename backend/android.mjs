@@ -3,12 +3,18 @@ import path from 'node:path';
 import {isIP} from 'node:net';
 import {run} from './process.mjs';
 import {coordinates} from './validation.mjs';
+import {distanceBetween} from './geo.mjs';
+import {onPrivateTunnel} from './network.mjs';
 
 const PACKAGE = 'io.appium.settings';
 const SERVICE = `${PACKAGE}/.LocationService`;
 const TRACKER_SERVICE = `${PACKAGE}/.ForegroundService`;
 const VALID_SERIAL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 const COMMAND_ERROR = /(?:^|\n)\s*(?:error\b|failure\b|exception\b|security\s*exception\b|java\.[\w.]*exception\b)|permission denial|permission denied|not allowed to start|requires? permission|device (?:offline|unauthorized)|no devices\/emulators found|more than one device/i;
+const ADB_PORT = 5555;
+const RECONNECT_INTERVAL_MS = 15_000;
+// The helper's tracker ignores moves under a metre on phones without Google Play Services.
+const TRACKER_STEP_METERS = 1;
 const exists = async file => { try { await access(file); return true; } catch { return false; } };
 
 export function wifiEndpoint(value) {
@@ -21,6 +27,16 @@ export function wifiEndpoint(value) {
 function networkSerial(serial) {
   try { return wifiEndpoint(serial) === serial; } catch { return /^adb-[A-Za-z0-9_-]+\._adb-tls-connect\._tcp\.?$/.test(serial); }
 }
+
+// One complete fix for the helper. It repeats these values every two seconds until the next
+// command, so a fix without a speed always says the phone is standing still.
+function locationArgs({latitude, longitude, speed = 0, bearing = null, altitude = null, accuracy = 5}) {
+  const extras = {latitude, longitude, accuracy, speed, bearing, altitude};
+  return ['am', 'start-foreground-service', '-n', SERVICE,
+    ...Object.entries(extras).filter(([, value]) => Number.isFinite(value)).flatMap(([key, value]) => ['--es', key, String(value)])];
+}
+
+const connectSucceeded = result => result.code === 0 && /(?:already )?connected to/i.test(result.output) && !/failed|cannot|unable/i.test(result.output);
 
 // Linux adb reports "no permissions" until udev rules let this user open the phone's USB device.
 const USB_PERMISSION_HINT = 'This computer isn’t allowed to open the phone’s USB connection. On Ubuntu or Debian, run sudo apt install android-sdk-platform-tools-common, then reconnect the cable.';
@@ -39,13 +55,24 @@ export function parseDevices(output, connection = 'usb') {
 }
 
 export class AndroidAdapter {
-  constructor({rootPath = process.cwd(), resourcesPath, runner = run, onSessionEnd = () => {}, onLocationRefresh = () => {}} = {}) {
+  constructor({rootPath = process.cwd(), resourcesPath, runner = run, onSessionEnd = () => {}, onLocationRefresh = () => {}, now = Date.now, tunnel = onPrivateTunnel} = {}) {
     this.rootPath = rootPath;
     this.resourcesPath = resourcesPath;
     this.runner = runner;
     this.onSessionEnd = onSessionEnd;
     this.onLocationRefresh = onLocationRefresh;
+    this.now = now;
+    this.tunnel = tunnel;
     this.connection = 'usb';
+    // { host, serial, name } for the one Android phone with a saved Tailscale address, and
+    // { endpoint, serial } for the last one used over Wi-Fi.
+    this.tailscale = null;
+    this.lastWifi = null;
+    this.openTailscale = undefined;
+    this.reconnectAt = 0;
+    this.reconnecting = null;
+    // Saved addresses answered by another phone, or by one that hasn't allowed this computer.
+    this.refusedEndpoints = new Set();
     this.knownUsb = new Set();
     this.knownWifi = new Map();
     this.active = new Map();
@@ -56,7 +83,7 @@ export class AndroidAdapter {
   // The helper on the phone keeps the location, so this only needs its own bookkeeping.
   successor(connection) {
     const next = new AndroidAdapter(this);
-    next.connection = connection;
+    next.connection = connection; next.tailscale = this.tailscale; next.lastWifi = this.lastWifi;
     return next;
   }
 
@@ -176,8 +203,53 @@ export class AndroidAdapter {
     return {ready: true, detail: `${this.connection === 'wifi' ? 'Wi-Fi' : 'USB'} connected. Ready to set a location.`};
   }
 
+  tailscaleEndpoint() { return this.tailscale ? `${this.tailscale.host}:${ADB_PORT}` : null; }
+  // ADB redials a dropped address by itself, so it must let go of the saved Tailscale address
+  // once Tailscale or Meshnet is off here, or the address is changed or cleared.
+  async releaseTailscale() {
+    const saved = this.tailscaleEndpoint(), previous = this.openTailscale;
+    const open = saved && await this.tunnel(this.tailscale.host) ? saved : null;
+    this.openTailscale = open;
+    const stale = previous === undefined ? (open ? null : saved) : previous === open ? null : previous;
+    if (stale) await this.command(['disconnect', stale], {timeoutMs: 5000, tolerateFailure: true}).catch(() => {});
+  }
+
+  // ADB finds a phone paired with Wireless debugging by itself, but forgets one connected by
+  // address after a long drop or a restart. Try the saved addresses again without holding up
+  // the scan; the next scan lists the phone. The phone's hardware serial decides if it stays.
+  reconnectSaved(entries) {
+    if (this.connection !== 'wifi' || this.reconnecting || this.now() < this.reconnectAt) return;
+    const online = entries.filter(entry => entry.adbState === 'device');
+    const saved = [
+      ...(this.openTailscale ? [{endpoint: this.openTailscale, serial: this.tailscale.serial, host: this.tailscale.host}] : []),
+      ...(this.lastWifi ? [this.lastWifi] : []),
+    ].filter(item => !this.refusedEndpoints.has(item.endpoint) && !online.some(entry => entry.hardwareId === item.serial || entry.serial === item.endpoint));
+    if (!saved.length) return;
+    this.reconnectAt = this.now() + RECONNECT_INTERVAL_MS;
+    this.reconnecting = (async () => {
+      const found = new Set();
+      for (const {endpoint, serial, host} of saved) {
+        if (found.has(serial) || (host && !await this.tunnel(host))) continue;
+        try {
+          const result = await this.command(['connect', endpoint], {timeoutMs: 5000, tolerateFailure: true});
+          // Asking again would show the "Allow debugging" prompt on that phone every few seconds.
+          if (/authenticate|unauthorized/i.test(result.output)) this.refusedEndpoints.add(endpoint);
+          if (!connectSucceeded(result)) continue;
+          // ADB also answers "already connected" for a dead connection. Dropping one that doesn't
+          // reply, or that belongs to another phone, lets the next try start fresh.
+          const identity = await this.shell(endpoint, ['getprop', 'ro.serialno'], {timeoutMs: 5000}).then(result => result.stdout.trim(), () => null);
+          if (identity === serial) found.add(serial);
+          else if (identity) this.refusedEndpoints.add(endpoint);
+          if (identity !== serial) await this.command(['disconnect', endpoint], {timeoutMs: 5000, tolerateFailure: true});
+        } catch { /* Not reachable yet; a later scan tries again. */ }
+      }
+    })().finally(() => { this.reconnecting = null; });
+  }
+
   async list() {
+    await this.releaseTailscale();
     const entries = await this.transports();
+    this.reconnectSaved(entries);
     return Promise.all(entries.map(async entry => {
       const device = {id: `android:${entry.hardwareId || entry.serial}`, serial: entry.serial, ...(entry.hardwareId ? {hardwareId: entry.hardwareId} : {}), platform: 'android', name: (entry.fields.model || entry.serial).replaceAll('_', ' '), osVersion: '', connection: this.connection};
       if (entry.adbState !== 'device') return {...device, state: entry.adbState === 'no-permissions' ? 'unauthorized' : entry.adbState, detail: entry.adbState === 'no-permissions' ? USB_PERMISSION_HINT : entry.adbState === 'unauthorized' ? 'Unlock this phone and accept the USB debugging prompt.' : 'Phone is offline. Reconnect it.'};
@@ -210,17 +282,25 @@ export class AndroidAdapter {
     const serial = await this.assertConnected(device);
     const {stdout} = await this.shell(serial, ['ip', '-o', '-4', 'addr', 'show']);
     const address = stdout.match(/\b(?:wlan|wifi)\d+\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})\//)?.[1];
-    if (!address || isIP(address) !== 4 || /^(?:127\.|169\.254\.|0\.)/.test(address)) throw new Error('Connect your phone to the same Wi-Fi network as this computer first.');
-    const endpoint = wifiEndpoint(`${address}:5555`);
-    await this.command(['-s', serial, 'tcpip', '5555']);
+    const usable = address && isIP(address) === 4 && !/^(?:127\.|169\.254\.|0\.)/.test(address);
+    const saved = this.tailscale?.serial === serial ? this.tailscaleEndpoint() : null;
+    const tailscale = saved && await this.tunnel(this.tailscale.host) ? saved : null;
+    const off = 'Neither Tailscale nor Nord Meshnet is connected on this computer. Turn on the one you use, then try again.';
+    if (!usable && saved && !tailscale) throw new Error(off);
+    if (!usable && !tailscale) throw new Error('Connect your phone to the same Wi-Fi network as this computer first.');
+    const endpoints = [...(tailscale ? [tailscale] : []), ...(usable ? [wifiEndpoint(`${address}:${ADB_PORT}`)] : [])];
+    await this.command(['-s', serial, 'tcpip', String(ADB_PORT)]);
     // Android restarts adbd here; the location helper keeps running on the phone.
-    let connected = false;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let endpoint = null;
+    for (let attempt = 0; attempt < 4 && !endpoint; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 750));
-      const result = await this.command(['connect', endpoint], {timeoutMs: 5000, tolerateFailure: true});
-      if (result.code === 0 && /(?:already )?connected to/i.test(result.output) && !/failed|cannot|unable/i.test(result.output)) { connected = true; break; }
+      for (const candidate of endpoints) {
+        // A search that times out on one address must not stop the other from being tried.
+        const result = await this.command(['connect', candidate], {timeoutMs: 5000, tolerateFailure: true}).catch(error => { if (error.code === 'ETIMEDOUT') return null; throw error; });
+        if (result && connectSucceeded(result)) { endpoint = candidate; break; }
+      }
     }
-    if (!connected) throw new Error('Could not reach your phone on Wi-Fi. Keep USB connected and check the network or firewall.');
+    if (!endpoint) throw new Error(saved && !tailscale ? `Could not reach your phone on Wi-Fi. ${off}` : tailscale ? 'Could not reach your phone through its Tailscale or Meshnet address or on Wi-Fi. Keep USB connected and check that Tailscale or Meshnet is on for both devices.' : 'Could not reach your phone on Wi-Fi. Keep USB connected and check the network or firewall.');
     const identity = (await this.shell(endpoint, ['getprop', 'ro.serialno'])).stdout.trim();
     if (identity !== serial) throw new Error('The Wi-Fi phone does not match the selected USB phone. Staying on USB.');
     const info = await this.info(endpoint);
@@ -234,6 +314,8 @@ export class AndroidAdapter {
     const address = wifiEndpoint(endpoint);
     if (code !== undefined && (typeof code !== 'string' || !/^\d{6}$/.test(code))) throw new Error('Enter the six-digit pairing code shown on the phone.');
     if (this.connection !== 'wifi') throw new Error('Choose Wi-Fi before pairing or connecting.');
+    await this.reconnecting;
+    this.refusedEndpoints.delete(address);
     const pairing = code !== undefined;
     // The short-lived pairing secret goes through stdin, never command arguments or settings.
     const result = await this.command([pairing ? 'pair' : 'connect', address], {
@@ -309,7 +391,8 @@ export class AndroidAdapter {
     const latest = this.active.get(device.serial);
     if (!latest || latest.sessionId !== target?.sessionId) return;
     const recent = latest.recentTargets?.filter(p => Date.now() - p.sentAt <= 6000) || [];
-    if (this.matchesLocation(actual, latest) || recent.some(p => this.matchesLocation(actual, p))) {
+    const near = actual && distanceBetween([actual.longitude, actual.latitude], [latest.longitude, latest.latitude]) <= TRACKER_STEP_METERS;
+    if (near || recent.some(p => this.matchesLocation(actual, p))) {
       this.healthFailures.delete(device.serial);
       // This is a readback confirmation time, not the phone fix's timestamp:
       // the upstream receiver exposes coordinates but does not expose fix age.
@@ -349,7 +432,7 @@ export class AndroidAdapter {
     }
     // Appium 8.0.9 replaces the previous target in onStartCommand and then emits
     // fresh timestamped fixes every 2000 ms on-device; no desktop restart loop.
-    await this.shell(serial, ['am', 'start-foreground-service', '-n', SERVICE, '--es', 'latitude', String(latitude), '--es', 'longitude', String(longitude), '--es', 'accuracy', '5']);
+    await this.shell(serial, locationArgs({latitude, longitude}));
     await this.waitForService(serial, true);
     await this.verifyLocation(serial, {latitude, longitude});
     return {ok: true, message: 'The Android helper reports the selected coordinates. Other apps may take a moment to receive the new location.', latitude, longitude};
@@ -364,7 +447,8 @@ export class AndroidAdapter {
     this.active.set(serial, {...target, ...point, recentTargets});
     // Appium 8.0.9 onStartCommand reschedules an immediate fix on the existing
     // service. No setup/readback retry loop on each one-second route update.
-    await this.shell(serial, ['am', 'start-foreground-service', '-n', SERVICE, '--es', 'latitude', String(point.latitude), '--es', 'longitude', String(point.longitude), '--es', 'accuracy', '5'], {timeoutMs: 5000});
+    const {speed, bearing, altitude, accuracy} = input;
+    await this.shell(serial, locationArgs({...point, speed, bearing, altitude, accuracy}), {timeoutMs: 5000});
     return {ok: true, refreshedAt: new Date().toISOString()};
   }
 
@@ -393,10 +477,16 @@ export class AndroidAdapter {
     return {reset: true};
   }
 
+  // Leaving Wi-Fi or quitting: ADB keeps running and would go on redialling this address.
+  async closeTailscale() {
+    if (this.connection === 'wifi' && this.tailscale) await this.command(['disconnect', this.tailscaleEndpoint()], {timeoutMs: 5000, tolerateFailure: true}).catch(() => {});
+  }
+
   async dispose({restore = true} = {}) {
-    if (!restore) return;
+    if (!restore) return this.closeTailscale();
     const results = await Promise.allSettled([...this.active.values()].map(device => this.clear(device)));
     const failures = results.filter(result => result.status === 'rejected');
+    await this.closeTailscale();
     if (failures.length) throw new Error(`Could not verify Android location cleanup: ${failures.map(result => result.reason.message).join(' ')}`);
   }
 }

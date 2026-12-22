@@ -1,9 +1,9 @@
 """Protocol behavior tests; all USB and location calls are replaced, no phone access."""
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import ios_bridge as bridge_module
 
@@ -293,8 +293,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         token = bridge_module.CONNECTION.set("wifi")
         try:
             with patch.object(bridge_module, "get_mobdev2_lockdowns", network_devices), patch.object(bridge_module, "usb_lockdown", AsyncMock()) as usb:
-                with patch.object(bridge_module.CoreDeviceTunnelProxy, "create", AsyncMock(return_value="proxy")):
-                    self.assertEqual(await bridge_module.strict_usb_provider(wanted, True, True), ("proxy", selected))
+                proxy = SimpleNamespace(_service=SimpleNamespace(socket=MagicMock()))
+                with patch.object(bridge_module.CoreDeviceTunnelProxy, "create", AsyncMock(return_value=proxy)):
+                    self.assertEqual(await bridge_module.strict_usb_provider(wanted, True, True), (proxy, selected))
                 usb.assert_not_awaited()
             self.assertTrue(options[0]["only_paired"])
             other.close.assert_awaited_once()
@@ -328,6 +329,63 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bridge.session)
             session["location"].clear.assert_awaited_once()
         self.assertEqual(bridge_module.CONNECTION.get(), "usb")
+
+    async def test_a_dozing_wifi_phone_keeps_its_session_but_a_silent_usb_phone_does_not(self):
+        for connection, survives in (("wifi", True), ("usb", False)):
+            bridge, session, _ = self.connected_bridge(refresh_interval=60, acknowledgement_timeout=0.05, wifi_acknowledgement_timeout=5)
+            session["connection"] = connection
+            params = {"udid": "phone", "connection": connection, "latitude": 1, "longitude": 2}
+            with patch.object(bridge_module, "emit") as emit:
+                await bridge.dispatch("set", params)
+                async def doze(_lat, _lon):
+                    await asyncio.sleep(0.3)
+                session["location"].set = doze
+                if survives:
+                    self.assertTrue((await bridge.dispatch("update", params))["applied"])
+                    self.assertIs(bridge.session, session)
+                    emit.assert_not_called()
+                else:
+                    with self.assertRaises(TimeoutError):
+                        await bridge.dispatch("update", params)
+                    self.assertIsNone(bridge.session)
+
+    async def test_wifi_patience_ends_and_never_covers_the_first_location(self):
+        for active in (True, False):
+            bridge, session, _ = self.connected_bridge(refresh_interval=60, acknowledgement_timeout=0.05,
+                                                       wifi_acknowledgement_timeout=0.15 if active else 60)
+            session["connection"], session["active"] = "wifi", active
+            async def silent(_lat, _lon):
+                await asyncio.Event().wait()
+            session["location"].set = silent
+            with patch.object(bridge_module, "emit") as emit:
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(bridge.dispatch("set", {"udid": "phone", "connection": "wifi", "latitude": 1, "longitude": 2}), 3)
+            self.assertIsNone(bridge.session)
+            self.assertEqual(emit.call_args.args[0]["event"], "session-ended")
+
+    async def test_stay_awake_request_is_renewed_and_survives_a_refusal(self):
+        requests, closed = [], []
+        class Assertions:
+            def __init__(self, rsd):
+                self.rsd = rsd
+            @asynccontextmanager
+            async def create_power_assertion(self, kind, name, timeout):
+                requests.append((self.rsd, kind, name, timeout))
+                if len(requests) == 2:
+                    raise ConnectionError("refused")
+                yield
+            async def close(self):
+                closed.append(True)
+        with patch.object(bridge_module, "PowerAssertionService", Assertions), patch.object(bridge_module, "AWAKE_RENEW_SECONDS", 0.005), \
+                self.assertLogs(level="WARNING"):
+            task = asyncio.create_task(bridge_module.Bridge().keep_awake("phone tunnel"))
+            await self.wait_until(lambda: len(requests) >= 4)
+            self.assertEqual(closed, [True])
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(set(requests), {("phone tunnel", "AMDPowerAssertionTypeWirelessSync", "Wraith", 180)})
+        self.assertEqual(closed, [True, True])
 
     async def test_update_retargets_the_live_stream_without_reconnecting(self):
         bridge, session, _ = self.connected_bridge(refresh_interval=60)
@@ -432,9 +490,30 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
     async def test_tailscale_address_is_never_dialled_while_tailscale_is_off(self):
         with patch.object(bridge_module, "tailscale_running", return_value=False), \
                 patch.object(bridge_module.asyncio, "open_connection", AsyncMock()) as dial:
-            with self.assertRaisesRegex(ConnectionError, "Tailscale is not connected"):
+            with self.assertRaisesRegex(ConnectionError, "Neither Tailscale nor Nord Meshnet is connected"):
                 await bridge_module.TailscaleRoute().open(self.TAILSCALE)
         dial.assert_not_awaited()
+
+    def test_only_a_tunnel_counts_as_connected_not_a_network_with_the_same_addresses(self):
+        def adapter(name, description, address):
+            v4 = "." in address
+            return SimpleNamespace(name=name, nice_name=description, ips=[SimpleNamespace(is_IPv4=v4, ip=address if v4 else (address, 0, 0))])
+        for platform, name, description, link, expected in (
+                ("win32", "{1}", "Tailscale Tunnel", None, True), ("win32", "{2}", "NordLynx Tunnel", None, True),
+                ("win32", "{3}", "Intel(R) Ethernet Controller", None, False), ("win32", "{4}", "Wireless LAN Card", None, False),
+                ("darwin", "utun4", "utun4", None, True), ("darwin", "en0", "en0", None, False),
+                ("linux", "tailscale0", "tailscale0", "65534", True), ("linux", "nordlynx", "nordlynx", "65534", True),
+                ("linux", "wlan0", "wlan0", "1", False)):
+            for address in ("100.64.0.9", "fd7a:115c:a1e0::9"):
+                probe = MagicMock()
+                probe.__enter__.return_value.getsockname.return_value = (address, 5000)
+                with self.subTest(platform=platform, name=name, address=address), \
+                        patch.object(bridge_module.sys, "platform", platform), \
+                        patch.object(bridge_module.socket, "socket", return_value=probe), \
+                        patch.object(bridge_module, "link_type", return_value=link), \
+                        patch.object(bridge_module.ifaddr, "get_adapters", return_value=[
+                            adapter("other", "Tailscale Tunnel", "169.254.1.1"), adapter(name, description, address)]):
+                    self.assertIs(bridge_module.tailscale_running("100.64.0.2"), expected)
 
     def test_pairing_accepts_only_the_right_proof(self):
         from srptools import SRPContext, SRPServerSession
@@ -475,7 +554,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             await route.search
             finished = route.search
             for _ in range(2):
-                with self.assertRaisesRegex(ConnectionError, "on Wi-Fi, not cellular, with Tailscale on"):
+                with self.assertRaisesRegex(ConnectionError, "on Wi-Fi, not cellular, with Tailscale or Meshnet on"):
                     await route.open(self.TAILSCALE)
             self.assertIs(route.search, finished)
             route.allow_search("100.64.0.2")
@@ -523,7 +602,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bridge.dispatch("discover", params), [local, other])
         bridge.route.open = AsyncMock(return_value=SimpleNamespace(close=AsyncMock()))
         phone, second = await bridge.dispatch("discover", params)
-        self.assertEqual((phone["name"], phone["state"], phone["detail"], second), ("Test phone", "ready", "Connected through Tailscale.", other))
+        self.assertEqual((phone["name"], phone["state"], phone["detail"], second), ("Test phone", "ready", "Connected through the saved iPhone address.", other))
         bridge.discover_direct = AsyncMock(side_effect=OSError("no local network"))
         [phone] = await bridge.dispatch("discover", params)
         self.assertEqual(phone["state"], "ready")
@@ -578,7 +657,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 async def __aexit__(self, *_args):
                     pass
             params = {"connection": "wifi", "tailscale": self.TAILSCALE, "udid": self.PHONE, "latitude": 1, "longitude": 2}
-            with patch.object(bridge_module.userspace_tunnel, "UserspaceRsdTunnel", Tunnel), \
+            awake = AsyncMock()
+            with patch.object(bridge_module.userspace_tunnel, "UserspaceRsdTunnel", Tunnel), patch.object(bridge, "keep_awake", awake), \
                     patch.object(bridge_module, "DvtProvider", Service), patch.object(bridge_module, "LocationSimulation", Service), \
                     patch.object(bridge_module, "connection_lockdown", AsyncMock(side_effect=AssertionError("lockdown"))), \
                     patch.object(bridge_module, "emit"):
@@ -592,8 +672,28 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 bridge.route.open.assert_awaited_once()
                 bridge.ensure_image.assert_awaited_once()
                 await bridge.close_session(False)
+            awake.assert_called_once()
             self.assertEqual(providers, [(service, None)])
             service.close.assert_awaited()
+
+    async def test_silent_developer_services_end_with_a_reason_and_close_the_route(self):
+        service = SimpleNamespace(close=AsyncMock())
+        bridge = bridge_module.Bridge()
+        bridge.route.open = AsyncMock(return_value=service)
+        class Tunnel:
+            def __init__(self, **_kwargs):
+                pass
+            async def __aenter__(self):
+                await asyncio.sleep(3600)
+            async def __aexit__(self, *_args):
+                pass
+        params = {"connection": "wifi", "tailscale": self.TAILSCALE, "udid": self.PHONE, "latitude": 1, "longitude": 2}
+        with patch.object(bridge_module.userspace_tunnel, "UserspaceRsdTunnel", Tunnel), patch.object(bridge_module, "TUNNEL_TIMEOUT", 0.05):
+            with self.assertRaisesRegex(ConnectionError, "answered at 100.64.0.2, but its developer services did not.*Stay invisible on LAN and VPN bypass prevention"):
+                await bridge.dispatch("set", params)
+        service.close.assert_awaited_once()
+        self.assertIsNone(bridge.session)
+        self.assertIsNone(bridge.transport_error)
 
     async def test_unreachable_tailscale_falls_back_to_local_wifi_then_names_the_tailscale_problem(self):
         bridge = bridge_module.Bridge()

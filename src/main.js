@@ -307,7 +307,7 @@ $('#app').innerHTML = `
       </div>
     </div>
     <div class="settings-group"><h3>Location sessions</h3><label class="setting-row"><span><strong>Restore on quit</strong><small>Wraith tries to stop location simulation before it closes. Keep the phone connected.</small></span><input id="restore-preference" type="checkbox" class="switch" /></label></div>
-    <form id="tailscale-form" class="settings-group" novalidate><h3>iPhone over Tailscale (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. The iPhone must be on Wi-Fi; it disconnects on cellular alone. Needs Tailscale on this computer and the iPhone, signed in to the same tailnet.</p><label class="field-label" for="tailscale-address">iPhone's Tailscale address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
+    <form id="tailscale-form" class="settings-group" novalidate><h3>Phone over Tailscale or Nord Meshnet (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. Use one of them on both devices, signed in to the same account or tailnet, and turn the other off.</p><label class="field-label" for="tailscale-phone">Your phone</label><select id="tailscale-phone" class="text-input"><option value="ios">iPhone</option><option value="android">Android</option></select><p id="tailscale-note" class="settings-note"></p><label class="field-label" for="tailscale-address">Phone's Tailscale or Meshnet address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
     <div class="settings-group"><h3>Device tools</h3><div id="runtime-status"></div><button id="install-runtime" class="secondary-button">${icon('download')} Prepare device tools</button><p class="settings-note">First-time preparation may need an internet connection.</p></div>
     <form id="provider-form" class="settings-group"><h3>Place search</h3><label class="field-label" for="provider-url">Photon-compatible endpoint</label><input id="provider-url" class="text-input" type="url" required placeholder="https://photon.komoot.io/api/" /><p class="settings-note">Search runs only when you submit. Map tiles come from OpenStreetMap. With a Geoapify key, search uses Geoapify and falls back to this endpoint.</p><div class="button-row"><button type="submit" class="secondary-button compact">Save endpoint</button><button id="reset-provider" type="button" class="text-button">Reset</button></div></form>
     <div class="settings-group"><h3>Free API keys</h3>
@@ -320,7 +320,7 @@ $('#app').innerHTML = `
 
   <dialog id="save-dialog" class="small-dialog" aria-labelledby="save-title"><div class="sheet-heading"><div><span class="eyebrow">Saved place</span><h2 id="save-title">Save this place</h2></div><button class="icon-button" data-close="save-dialog" aria-label="Close save place">${icon('x')}</button></div><form id="save-form"><label class="field-label" for="place-name">Name</label><input id="place-name" class="text-input" maxlength="120" required placeholder="Place name" /><input id="place-id" type="hidden" /><p id="save-coordinates" class="settings-note"></p><button class="primary-button" type="submit"><span>Save place</span>${icon('bookmark')}</button></form></dialog>
   <dialog id="route-name-dialog" class="small-dialog" aria-labelledby="route-name-title"><div class="sheet-heading"><div><span class="eyebrow">Saved route</span><h2 id="route-name-title">Save this route</h2></div><button class="icon-button" data-close="route-name-dialog" aria-label="Close save route">${icon('x')}</button></div><form id="route-name-form"><label class="field-label" for="route-name">Name</label><input id="route-name" class="text-input" maxlength="120" required placeholder="Route name" /><p class="settings-note">Saved routes keep the full path, so they replay without planning again.</p><button class="primary-button" type="submit"><span id="route-name-submit">Save route</span>${icon('bookmark')}</button></form></dialog>
-  <div id="toast" class="toast" role="status" hidden><span id="toast-icon"></span><span id="toast-message"></span><button id="toast-close" class="icon-button" aria-label="Dismiss notification">${icon('x')}</button></div>
+  <div id="toast" class="toast" role="status" popover="manual" hidden><span id="toast-icon"></span><span id="toast-message"></span><button id="toast-close" class="icon-button" aria-label="Dismiss notification">${icon('x')}</button></div>
 `;
 
 const map = L.map('map', { zoomControl: false, attributionControl: true, minZoom: 2, maxZoom: 19, worldCopyJump: true }).setView([41.8827, -87.6233], 13);
@@ -370,6 +370,8 @@ function notify(message, error = false) {
   $('#toast-icon').innerHTML = icon(error ? 'help-circle' : 'check');
   $('#toast').classList.toggle('error', error);
   $('#toast').hidden = false;
+  // An open dialog covers the whole page, so lift the message above it each time.
+  $('#toast').hidePopover(); $('#toast').showPopover();
   paintIcons(true);
   toastTimer = setTimeout(() => { $('#toast').hidden = true; }, error ? 12000 : 4500);
 }
@@ -861,6 +863,7 @@ function renderSession() {
   setContent('#session-status', `<span class="session-status-icon">${icon(statusIcon, session.status === 'reconnecting' ? 'spin' : '')}</span><div><strong>${title}</strong><span>${esc(state.route?.message || session.message || session.label || 'Keep your phone connected.')}</span>${recoveryText}${refreshText}</div>${session.status === 'active' ? '<span class="live-tag"><span></span>Live</span>' : ''}`);
 }
 
+const savedTailscale = () => state.preferences[$('#tailscale-phone').value === 'android' ? 'androidTailscale' : 'tailscale'];
 function renderRuntime() {
   setContent('#runtime-status', ['ios', 'android'].map((platform) => {
     const runtime = state.runtime?.[platform] || {};
@@ -870,8 +873,9 @@ function renderRuntime() {
   setContent('#install-runtime', `${icon(pending ? 'loader-circle' : 'download', pending ? 'spin' : '')} ${pending ? 'Preparing…' : isPreview ? 'Available in the desktop app' : 'Prepare device tools'}`);
   if (document.activeElement !== $('#restore-preference')) $('#restore-preference').checked = state.preferences.restoreOnQuit !== false;
   if (document.activeElement !== $('#guardrails-preference')) $('#guardrails-preference').checked = guarded();
-  const tailscale = state.preferences.tailscale;
-  setContent('#tailscale-status', tailscale ? `Saved for ${esc(tailscale.name)}. To set it up, or if the phone stops answering, connect it by USB and choose <strong>Switch to Wi-Fi</strong>.` : 'Copy the address from the Tailscale app on the iPhone, then connect the iPhone by USB and save it here.');
+  const tailscalePhone = $('#tailscale-phone').value, tailscale = savedTailscale();
+  $('#tailscale-note').innerHTML = tailscalePhone === 'ios' ? 'The iPhone must be on Wi-Fi to connect; it can\'t start on cellular. For Nord, turn on Meshnet on both devices. This computer doesn\'t need the VPN connected. Turn off <strong>Post-quantum encryption</strong>, <strong>Stay invisible on LAN</strong> and <strong>VPN bypass prevention</strong> in the iPhone\'s NordVPN app.' : 'Not tested on a real Android phone yet, over Tailscale or Meshnet. Switching turns on network debugging on port 5555; restart the phone to turn it off.';
+  setContent('#tailscale-status', tailscale ? `Saved for ${esc(tailscale.name)}. To set it up, or if the phone stops answering, connect it by USB and choose <strong>Switch to Wi-Fi</strong>.` : 'Copy the phone’s own address from the Tailscale or NordVPN app, then connect the phone by USB and save it here.');
   $('#tailscale-save').disabled = $('#tailscale-clear').disabled = pending || state.busy;
   $('#tailscale-clear').hidden = !tailscale;
   const drift = state.preferences.drift || 'subtle';
@@ -953,6 +957,7 @@ function handoffPhone() {
   // Without a location to carry over, choosing USB needs no handoff.
   return state.session ? state.session.status === 'active' ? device : null : connection === 'usb' ? device : null;
 }
+let connectionError = '';
 function renderConnections() {
   const mode = state.preferences.connection || 'usb';
   const busy = pending || state.busy, phone = handoffPhone();
@@ -960,7 +965,7 @@ function renderConnections() {
     button.setAttribute('aria-pressed', String(button.dataset.connection === mode));
     button.disabled = busy;
   });
-  $('#wifi-status').textContent = busy ? 'Checking the connection… Keep the cable connected.' : phone ? mode === 'usb' ? 'Ready to switch. Wraith will check this same phone over Wi-Fi first.' : 'Connected over Wi-Fi. To switch back, connect the cable and unlock your phone.' : state.session ? 'Your phone isn’t answering on this connection. Choose the other one to look for it there.' : `Using ${mode === 'wifi' ? 'Wi-Fi' : 'USB'}. ${state.devices.length} phone${state.devices.length === 1 ? '' : 's'} found.`;
+  $('#wifi-status').textContent = busy ? 'Checking the connection… This can take up to two minutes. Keep the cable connected.' : connectionError ? connectionError : phone ? mode === 'usb' ? 'Ready to switch. Wraith will check this same phone over Wi-Fi first.' : 'Connected over Wi-Fi. To switch back, connect the cable and unlock your phone.' : state.session ? 'Your phone isn’t answering on this connection. Choose the other one to look for it there.' : `Using ${mode === 'wifi' ? 'Wi-Fi' : 'USB'}. ${state.devices.length} phone${state.devices.length === 1 ? '' : 's'} found.`;
   $('#wifi-handoff').hidden = !phone;
   $('#switch-to-wifi').textContent = mode === 'wifi' ? 'Switch to USB' : 'Switch to Wi-Fi';
   $('#switch-to-wifi').disabled = $('#wifi-prompt-switch').disabled = Boolean(busy);
@@ -973,12 +978,17 @@ function renderConnections() {
   $('#wifi-ios').hidden = $('#wifi-phone').value !== 'ios';
   $('#wifi-android').hidden = $('#wifi-phone').value !== 'android';
 }
+// The reason stays in the dialog until the next try, because the switch can outlast the user's attention.
+const connecting = action => async () => {
+  connectionError = '';
+  try { return await action(); } catch (error) { connectionError = error.message; throw error; }
+};
 async function switchConnection() {
   const phone = handoffPhone();
   if (!phone) return;
   const result = phone.connection === 'usb'
-    ? await runOperation(() => api.switchToWifi(phone.id), 'Connected over Wi-Fi. You can unplug the USB cable.')
-    : await runOperation(() => api.setConnection('usb'), 'Connected over USB. Keep the cable connected.');
+    ? await runOperation(connecting(() => api.switchToWifi(phone.id)), 'Connected over Wi-Fi. You can unplug the USB cable.')
+    : await runOperation(connecting(() => api.setConnection('usb')), 'Connected over USB. Keep the cable connected.');
   if (result && $('#wifi-dialog').open) $('#wifi-dialog').close();
 }
 
@@ -1069,7 +1079,7 @@ $('#retry-map').onclick = () => { tileErrors = 0; $('#map-error').hidden = true;
 $('#phone-chip').onclick = (event) => { event.stopPropagation(); if ($('#phone-popover').hidden) openPhonePopover(); else closePhonePopover(); };
 document.addEventListener('pointerdown', (event) => { if (!$('#phone-popover').hidden && !event.target.closest('#phone-popover, #phone-chip')) closePhonePopover(); });
 $('#help-button').onclick = openSetup;
-$('#settings-button').onclick = () => { replacingKey = false; $('#geoapify-key').value = ''; $('#provider-url').value = state.preferences.geocoderUrl || 'https://photon.komoot.io/api/'; $('#tailscale-address').value = state.preferences.tailscale?.host || ''; renderRuntime(); applyTheme(); paintIcons(true); $('#settings-dialog').showModal(); };
+$('#settings-button').onclick = () => { replacingKey = false; $('#geoapify-key').value = ''; $('#provider-url').value = state.preferences.geocoderUrl || 'https://photon.komoot.io/api/'; $('#tailscale-phone').value = setupPlatform || 'ios'; $('#tailscale-address').value = savedTailscale()?.host || ''; renderRuntime(); applyTheme(); paintIcons(true); $('#settings-dialog').showModal(); };
 document.querySelectorAll('[data-drift-choice]').forEach(button => { button.onclick = () => runOperation(() => api.updatePreferences({ drift: button.dataset.driftChoice })); });
 document.querySelectorAll('[data-notify]').forEach(input => { input.onchange = () => runOperation(() => api.updatePreferences({ notifications: { [input.dataset.notify]: input.checked } })); });
 document.querySelectorAll('[data-theme-choice]').forEach(button => { button.onclick = () => runOperation(() => api.updatePreferences({ theme: button.dataset.themeChoice })); });
@@ -1186,11 +1196,13 @@ $('#install-runtime').onclick = () => runOperation(() => api.installRuntime(), '
 $('#guardrails-preference').onchange = () => runOperation(() => api.updatePreferences({ travelGuardrails: $('#guardrails-preference').checked }));
 $('#restore-preference').onchange = () => runOperation(() => api.updatePreferences({ restoreOnQuit: $('#restore-preference').checked }));
 const saveTailscale = async (address, message) => {
-  const result = await runOperation(() => api.setTailscaleAddress(address), message);
-  if (result) $('#tailscale-address').value = result.preferences.tailscale?.host || '';
+  const platform = $('#tailscale-phone').value;
+  const result = await runOperation(() => api.setTailscaleAddress({ platform, address }), message);
+  if (result && $('#tailscale-phone').value === platform) $('#tailscale-address').value = savedTailscale()?.host || '';
 };
 $('#tailscale-form').onsubmit = event => { event.preventDefault(); const address = $('#tailscale-address').value.trim(); if (address) saveTailscale(address, 'Address saved. With USB connected, choose Switch to Wi-Fi to finish.'); else $('#tailscale-address').focus(); };
-$('#tailscale-clear').onclick = () => saveTailscale(null, 'Tailscale address cleared.');
+$('#tailscale-phone').onchange = () => { $('#tailscale-address').value = savedTailscale()?.host || ''; renderRuntime(); };
+$('#tailscale-clear').onclick = () => saveTailscale(null, 'Phone address cleared.');
 $('#provider-form').onsubmit = (event) => { event.preventDefault(); const url = $('#provider-url').value.trim(); try { if (new URL(url).protocol !== 'https:') throw new Error(); } catch { notify('Use a valid HTTPS URL for your search provider.', true); return; } runOperation(() => api.updatePreferences({ geocoderUrl: url }), 'Search endpoint saved.'); };
 $('#reset-provider').onclick = () => { $('#provider-url').value = 'https://photon.komoot.io/api/'; runOperation(() => api.updatePreferences({ geocoderUrl: 'https://photon.komoot.io/api/' }), 'Default search endpoint restored.'); };
 $('#geoapify-form').onsubmit = async (event) => {
@@ -1225,6 +1237,7 @@ function openConnections() {
   closePhonePopover();
   $('#wifi-phone').value = setupPlatform || 'ios';
   $('#wifi-manual').open = !handoffPhone();
+  if (!pending) connectionError = '';
   renderConnections();
   $('#wifi-dialog').showModal();
 }
@@ -1238,7 +1251,7 @@ $('#wifi-prompt-dismiss').onclick = () => {
 $('#wifi-phone').onchange = renderConnections;
 $('#wifi-dialog').addEventListener('close', () => { $('#wifi-pair-code').value = ''; });
 document.querySelectorAll('[data-connection]').forEach(button => {
-  button.onclick = () => button.dataset.connection !== (state.preferences.connection || 'usb') && handoffPhone() ? switchConnection() : runOperation(() => api.setConnection(button.dataset.connection));
+  button.onclick = () => button.dataset.connection !== (state.preferences.connection || 'usb') && handoffPhone() ? switchConnection() : runOperation(connecting(() => api.setConnection(button.dataset.connection)));
 });
 $('#enable-iphone-wifi').onclick = () => runOperation(() => api.connectWifi({platform: 'ios', deviceId: selectedDeviceId}), 'Wi-Fi enabled. Choose Wi-Fi above to find your iPhone.');
 $('#wifi-pair-form').onsubmit = async event => {

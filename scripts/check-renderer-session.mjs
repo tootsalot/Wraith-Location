@@ -178,12 +178,26 @@ try {
   await page.locator('#wifi-prompt-dismiss').click();
   await page.evaluate(() => window.wraithFixture.setState({network: {wifi: true}}));
   assert.equal(await page.locator('#wifi-prompt').isVisible(), false, 'Dismissed prompts stay dismissed across heartbeats.');
+  // A failed switch must say why, above the open dialog and inside it, until the next try.
   await openConnections();
+  await page.evaluate(() => window.wraithFixture.failNextSwitch('Fixture: the phone did not answer.'));
+  await page.locator('#switch-to-wifi').click();
+  await page.waitForFunction(() => document.querySelector('#toast-message').textContent.startsWith('Fixture:'));
+  assert.equal(await page.locator('#toast').evaluate(toast => {
+    const { left, top, width, height } = toast.getBoundingClientRect(), dialog = document.querySelector('#wifi-dialog');
+    // A modal dialog makes the toast ignore the pointer, so compare the browser's own stacking order.
+    return toast.matches(':popover-open') && dialog.matches(':modal') && width > 0 && height > 0 && left >= 0 && top >= 0;
+  }), true, 'The error is hidden behind the dialog.');
+  await page.evaluate(() => window.wraithFixture.setState({warning: null}));
+  assert.equal(await page.locator('#wifi-status').textContent(), 'Fixture: the phone did not answer.');
+  await page.waitForTimeout(500);
+  await page.screenshot({path: path.join(artifacts, 'wraith-switch-failed.png')});
+  assert.equal(await page.locator('#switch-to-wifi').isEnabled(), true, 'A failed switch can be tried again.');
   await page.locator('#switch-to-wifi').click();
   await page.waitForFunction(() => !document.querySelector('#wifi-dialog').open);
   const handedOff = await page.evaluate(() => window.wraith.getState());
   assert.equal(handedOff.session.connection, 'wifi'); assert.equal(handedOff.route.status, 'running');
-  assert.deepEqual((await page.evaluate(() => window.wraithFixture.getCalls())).filter(c => c.method === 'switchToWifi'), [{method: 'switchToWifi', deviceId: phone.id}]);
+  assert.deepEqual((await page.evaluate(() => window.wraithFixture.getCalls())).filter(c => c.method === 'switchToWifi'), Array(2).fill({method: 'switchToWifi', deviceId: phone.id}));
   await openConnections();
   assert.equal(await page.locator('[data-connection="usb"]').isEnabled(), true, 'A live Wi-Fi location can switch back to USB.');
   assert.equal(await page.locator('#switch-to-wifi').textContent(), 'Switch to USB');

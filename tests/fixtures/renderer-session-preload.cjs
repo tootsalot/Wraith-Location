@@ -2,7 +2,7 @@
 const { contextBridge } = require('electron');
 const listeners = new Set();
 const calls = [];
-let plannedRoute;
+let plannedRoute, switchError = null;
 let state = {
   devices: [{
     id: 'ios:renderer-fixture',
@@ -47,7 +47,7 @@ const unexpected = method => async () => {
 contextBridge.exposeInMainWorld('wraith', {
   getState: async () => snapshot(),
   setConnection: async connection => { calls.push({method: 'setConnection', connection}); state.preferences.connection = connection; state.devices = state.devices.map(d => ({...d, connection})); if (state.session) state.session.connection = connection; return publish(); },
-  switchToWifi: async deviceId => { calls.push({method: 'switchToWifi', deviceId}); state.preferences.connection = 'wifi'; state.devices = state.devices.map(d => ({...d, connection: 'wifi'})); if (state.session) state.session.connection = 'wifi'; return publish(); },
+  switchToWifi: async deviceId => { calls.push({method: 'switchToWifi', deviceId}); if (switchError) { const message = switchError; switchError = null; throw new Error(message); } state.preferences.connection = 'wifi'; state.devices = state.devices.map(d => ({...d, connection: 'wifi'})); if (state.session) state.session.connection = 'wifi'; return publish(); },
   connectWifi: async value => { calls.push({method: 'connectWifi', ...value}); return publish(); },
   getRoute: async () => plannedRoute || null,
   planRoute: async value => {
@@ -94,5 +94,6 @@ contextBridge.exposeInMainWorld('wraithFixture', {
     state = { ...state, ...patch };
     return publish();
   },
+  failNextSwitch: async message => { switchError = message; },
   getCalls: async () => JSON.parse(JSON.stringify(calls)),
 });

@@ -465,7 +465,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
 .onboarding-detection.connected { color: var(--good); }
 
 /* Toast */
-.toast { position: fixed; top: 64px; left: 50%; z-index: 1000; transform: translateX(-50%); max-width: min(560px, calc(100vw - 40px)); display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); font-size: 13px; }
+.toast { position: fixed; inset: 64px auto auto 50%; margin: 0; color: inherit; z-index: 1000; transform: translateX(-50%); max-width: min(560px, calc(100vw - 40px)); display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); font-size: 13px; }
 #toast-icon { display: grid; color: var(--good); }
 .toast.error #toast-icon { color: var(--danger); }
 .toast .icon-button { width: 26px; height: 26px; }

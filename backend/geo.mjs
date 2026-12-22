@@ -65,6 +65,13 @@ export function pointAlong(path, distance) {
   return { latitude, longitude };
 }
 
+// Direction of travel along the path at the given distance, looking a few metres ahead.
+export function headingAlong(path, distance, lookahead = 5) {
+  const from = Math.max(0, Math.min(distance, path.distanceMeters - lookahead));
+  const a = pointAlong(path, from), b = pointAlong(path, from + lookahead);
+  return bearing([a.longitude, a.latitude], [b.longitude, b.latitude]);
+}
+
 // Shift a point by metres east and north. Accurate for the few-metre offsets used by GPS jitter.
 export function offsetPoint({ latitude, longitude }, east, north) {
   const lat = latitude + north / 111320;

@@ -31,6 +31,21 @@ const PLATFORMS = [
   {test: /-linux-amd64\.deb$/, os: 'linux', label: 'Debian or Ubuntu, 64-bit (.deb)'},
 ];
 
+/** Adds download rows for installers that arrived after the notes were written, keeping hand edits. */
+export function addDownloads(notes, assets) {
+  const lines = notes.split(/\r?\n/);
+  const header = lines.findIndex(line => line.startsWith('| Your computer | File |'));
+  if (header < 0) throw new Error('The release notes have no download table; add the new installer to them by hand.');
+  let row = header + 2;
+  for (const {test, label} of PLATFORMS) {
+    const file = assets.find(name => test.test(name));
+    const existing = lines.findIndex(line => line.startsWith(`| ${label} |`));
+    if (existing >= 0) row = existing + 1;
+    else if (file) lines.splice(row++, 0, `| ${label} | \`${file}\` |`);
+  }
+  return lines.join('\n');
+}
+
 /** Release notes in the style of the hand-written 0.2.1 release, for the user to edit before publishing. */
 export function releaseNotes({version, section, assets}) {
   const downloads = PLATFORMS.flatMap(platform => {
@@ -66,8 +81,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const section = changelogSection(await readFile(path.join(root, 'CHANGELOG.md'), 'utf8'), version);
     const assetsDir = option('--assets');
     const output = option('--out');
+    const addTo = option('--add-to');
     if (assetsDir && output) {
-      await writeFile(output, releaseNotes({version, section, assets: await readdir(assetsDir)}));
+      const assets = await readdir(assetsDir);
+      await writeFile(output, addTo ? addDownloads(await readFile(addTo, 'utf8'), assets) : releaseNotes({version, section, assets}));
       console.log(`Wrote release notes for ${version} to ${output}.`);
     } else {
       console.log(`Tag v${version} matches package.json and CHANGELOG.md has its section.`);

@@ -134,7 +134,7 @@ async function boot() {
     switchToWifi: id => controller.switchToWifi(id),
     setConnection: value => controller.setConnection(value),
     connectWifi: value => controller.connectWifi(value),
-    setTailscaleAddress: value => controller.setTailscaleAddress(value),
+    setTailscaleAddress: value => controller.setTailscaleAddress(value?.address, value?.platform),
     scanDevices: () => controller.scanDevices(),
     prepareDevice: id => controller.prepareDevice(id),
     applyLocation: value => controller.applyLocation(value),

@@ -39,7 +39,7 @@ export function supportsArchitecture(bytes, platform, arch, { allowWindowsX86 = 
 export function validateResources({ root = projectRoot, platform = process.platform, arch = process.arch, smoke = true } = {}) {
   const target = `${platform}-${arch}`;
   if (!['darwin-arm64', 'darwin-x64', 'win32-x64', 'linux-x64'].includes(target)) throw new Error(`Unsupported resource target ${target}.`);
-  // electron-builder 26.15.3's ${platform} macro is process.platform. This app's
+  // electron-builder 26.18.0's ${platform} macro is process.platform. This app's
   // runtime preparation and PyInstaller output are deliberately native builds.
   if (smoke && (platform !== process.platform || arch !== process.arch)) {
     throw new Error(`Build ${target} on a matching native host; this host is ${process.platform}-${process.arch}.`);

@@ -13,6 +13,7 @@ import ipaddress
 import json
 import logging
 import math
+from pathlib import Path
 import re
 import socket
 import ssl
@@ -22,11 +23,17 @@ PROTOCOL_VERSION = 3
 PINNED_VERSION = "11.12.4"
 REFRESH_INTERVAL = 1.0
 LOCATION_ACK_TIMEOUT = 5.0
+# A dozing iPhone turns its Wi-Fi off for a while, and closing the session then would return it
+# to its real location. Must stay below the app's update timeout, which ends the helper.
+WIFI_ACK_TIMEOUT = 30.0
+AWAKE_SECONDS = 180  # How long one request to stay awake lasts if this computer disappears.
+AWAKE_RENEW_SECONDS = 60
 PROTOCOL_OUT = sys.stdout
 # Third-party prints must never corrupt the protocol stream.
 sys.stdout = sys.stderr
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 
+import ifaddr
 from packaging.version import Version
 from pymobiledevice3 import usbmux
 from pymobiledevice3.exceptions import AlreadyMountedError, RemotePairingCompletedError
@@ -38,6 +45,7 @@ from pymobiledevice3.remote.tunnel_service import (CoreDeviceTunnelProxy, Remote
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 from pymobiledevice3.services.mobile_image_mounter import PersonalizedImageMounter, fetch_personalized_ddi
+from pymobiledevice3.services.power_assertion import PowerAssertionService
 
 
 def emit(value):
@@ -73,7 +81,8 @@ CONNECTION = ContextVar("wraith_connection", default="usb")
 # iOS refuses classic Wi-Fi lockdown on a VPN interface but serves RemotePairing there.
 # One iPhone can have a saved Tailscale address, tried before the local network. The
 # pinned library proves this computer to the phone but not the phone to this computer,
-# so only Tailscale, which authenticates both ends itself, may carry this route.
+# so only a network that authenticates both ends itself may carry this route: Tailscale, or
+# NordVPN Meshnet, which uses the same address range. The names below say Tailscale for both.
 TAILSCALE = ContextVar("wraith_tailscale", default=None)
 TAILSCALE_SERVICE = ContextVar("wraith_tailscale_service", default=None)
 TAILSCALE_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
@@ -81,6 +90,7 @@ PAIRING_PORT = 49152  # First dynamic port; the usual one, but iOS may choose an
 LAST_PORT = 65535
 ROUTE_TIMEOUT = 6.0  # Must stay well inside the app's request timeouts, which end the helper.
 PAIR_TIMEOUT = 20.0
+TUNNEL_TIMEOUT = 20.0  # Below the app's 45 second limit, so the user gets the reason and not a bare timeout.
 SEARCH_WORKERS = 200  # Below macOS's default limit of 256 open files.
 SEARCH_CONNECT_TIMEOUT = 1.0
 SEARCH_COOLDOWN = 300.0
@@ -99,19 +109,40 @@ def tailscale_target(params):
     if value is None:
         return None
     if not isinstance(value, dict) or not isinstance(value.get("host"), str) or not on_tailscale(value["host"]):
-        raise ValueError("Enter the iPhone's Tailscale address, for example 100.64.0.2.")
+        raise ValueError("Enter the iPhone's Tailscale or Meshnet address, for example 100.64.0.2.")
     if not isinstance(value.get("udid"), str) or not re.fullmatch(r"[A-Za-z0-9-]{8,80}", value["udid"]):
         raise ValueError("A specific iPhone identifier is required.")
     return {"host": value["host"], "udid": value["udid"], "name": str(value.get("name") or "iPhone")[:120],
             "osVersion": str(value.get("osVersion") or "")[:40]}
 
 
+def link_type(name):
+    return Path("/sys/class/net", name, "type").read_text().strip()
+
+
+def on_private_tunnel(address):
+    """Whether a VPN tunnel holds this address. Some ordinary networks hand out addresses in the
+    same range, and nothing there proves which device answers. Windows names the app's adapter.
+    macOS and Linux only show that it is a tunnel, so another VPN in this range passes there."""
+    address = ipaddress.ip_address(address)
+    for adapter in ifaddr.get_adapters():
+        if not any(ipaddress.ip_address(ip.ip if ip.is_IPv4 else ip.ip[0]) == address for ip in adapter.ips):
+            continue
+        if sys.platform == "win32":
+            return any(app in adapter.nice_name.lower() for app in ("tailscale", "nordlynx"))
+        if sys.platform == "darwin":
+            return adapter.name.startswith("utun")
+        return link_type(adapter.name) == "65534"  # ARPHRD_NONE: tun and WireGuard, never Ethernet or Wi-Fi.
+    return False
+
+
 def tailscale_running(host):
-    """Whether this computer would reach the address from its own Tailscale address. Sends nothing."""
+    """Whether this computer would reach the address through Tailscale or Meshnet. Sends nothing."""
     try:
         with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect((host, PAIRING_PORT))
-            return on_tailscale(probe.getsockname()[0])
+            source = probe.getsockname()[0]
+        return on_tailscale(source) and on_private_tunnel(source)
     except OSError:
         return False
 
@@ -128,7 +159,15 @@ class PairingSession(tunnel_service.SRPClientSession):
 def bounded_connection(address):
     # Upstream opens the tunnel socket synchronously with no timeout, which would
     # freeze the helper if the phone went silent at that moment.
-    return socket.create_connection(address, timeout=5)
+    connection = socket.create_connection(address, timeout=5)
+    outlast_silence(connection)
+    return connection
+
+
+def outlast_silence(connection):
+    """Windows drops a connection after a few unanswered retries, sooner than WIFI_ACK_TIMEOUT may allow."""
+    if sys.platform == "win32":
+        connection.setsockopt(socket.IPPROTO_TCP, 5, round(WIFI_ACK_TIMEOUT) + 10)  # TCP_MAXRT, in seconds.
 
 
 tunnel_service.SRPClientSession = PairingSession
@@ -193,9 +232,9 @@ class TailscaleRoute:
     async def open(self, target):
         host = target["host"]
         if not tailscale_running(host):
-            raise ConnectionError("Tailscale is not connected on this computer. Turn it on, then try again.")
+            raise ConnectionError("Neither Tailscale nor Nord Meshnet is connected on this computer. Turn on the one you use, then try again.")
         if target["udid"] not in set(iter_remote_paired_identifiers()):
-            raise ConnectionError("This iPhone is not set up for Tailscale yet. Connect it by USB and choose Switch to Wi-Fi.")
+            raise ConnectionError("This iPhone is not set up for Tailscale or Meshnet yet. Connect it by USB and choose Switch to Wi-Fi.")
         try:
             async with asyncio.timeout(ROUTE_TIMEOUT):
                 port = self.ports.get(host, PAIRING_PORT)
@@ -206,8 +245,8 @@ class TailscaleRoute:
             silent = isinstance(error, OSError) and not isinstance(error, ConnectionError)
         if self.start_search(target, silent):
             raise ConnectionError(f"Your iPhone did not answer at {host} yet. Wraith is searching for it, which can take two minutes. "
-                                  "Keep it unlocked and on Wi-Fi with Tailscale on, then try again.")
-        raise ConnectionError(f"Your iPhone did not answer at {host}. Unlock it and check that it is on Wi-Fi, not cellular, with Tailscale on. "
+                                  "Keep it unlocked and on Wi-Fi with Tailscale or Meshnet on, then try again.")
+        raise ConnectionError(f"Your iPhone did not answer at {host}. Unlock it and check that it is on Wi-Fi, not cellular, with Tailscale or Meshnet on. "
                               "If it still does not answer, connect it by USB and choose Switch to Wi-Fi again.")
 
     def start_search(self, target, silent):
@@ -295,7 +334,10 @@ async def strict_usb_provider(serial, autopair, remotepairing_fallback=False):
     try:
         if not lockdown.paired:
             raise RuntimeError("Unlock the iPhone and trust this computer first.")
-        return await CoreDeviceTunnelProxy.create(lockdown), lockdown
+        proxy = await CoreDeviceTunnelProxy.create(lockdown)
+        if CONNECTION.get() == "wifi":
+            outlast_silence(proxy._service.socket)
+        return proxy, lockdown
     except BaseException:
         await lockdown.close()
         raise
@@ -305,11 +347,13 @@ userspace_tunnel._create_no_root_tunnel_provider = strict_usb_provider
 
 
 class Bridge:
-    def __init__(self, refresh_interval=REFRESH_INTERVAL, acknowledgement_timeout=LOCATION_ACK_TIMEOUT):
+    def __init__(self, refresh_interval=REFRESH_INTERVAL, acknowledgement_timeout=LOCATION_ACK_TIMEOUT,
+                 wifi_acknowledgement_timeout=WIFI_ACK_TIMEOUT):
         self.session = None
         self.lock = asyncio.Lock()
         self.refresh_interval = refresh_interval
         self.acknowledgement_timeout = acknowledgement_timeout
+        self.wifi_acknowledgement_timeout = wifi_acknowledgement_timeout
         self.target_sequence = 0
         self.transport_error = None
         self.route = TailscaleRoute()
@@ -331,7 +375,7 @@ class Bridge:
 
     async def discover_tailscale(self, target):
         item = {"id": f"ios:{target['udid']}", "serial": target["udid"], "platform": "ios", "name": target["name"],
-                "osVersion": target["osVersion"], "connection": "wifi", "state": "ready", "detail": "Connected through Tailscale."}
+                "osVersion": target["osVersion"], "connection": "wifi", "state": "ready", "detail": "Connected through the saved iPhone address."}
         session = self.session
         if session and session["udid"] == target["udid"] and session.get("tailscale") and self.session_usable(session):
             return item
@@ -402,7 +446,7 @@ class Bridge:
                 self.route.allow_search(target["host"])
                 try:
                     if not encrypted_tunnel_works():
-                        raise RuntimeError("This build of Wraith cannot open the encrypted connection Tailscale needs. Rebuild the iPhone helper with Python 3.13.")
+                        raise RuntimeError("This build of Wraith cannot open the encrypted connection that Tailscale and Meshnet need. Rebuild the iPhone helper with Python 3.13.")
                     await pair_for_tailscale(lockdown)
                     tailscale = {"tailscale": {"paired": True}}
                 except Exception as error:
@@ -474,7 +518,14 @@ class Bridge:
             if service is not None:
                 stack.push_async_callback(service.close)
             tunnel = userspace_tunnel.UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing_fallback=False)
-            rsd = await stack.enter_async_context(tunnel)
+            try:
+                async with asyncio.timeout(TUNNEL_TIMEOUT if service is not None else None):
+                    rsd = await stack.enter_async_context(tunnel)
+            except TimeoutError:
+                if service is None:
+                    raise
+                raise ConnectionError(f"Your iPhone answered at {TAILSCALE.get()['host']}, but its developer services did not. "
+                                      "If you use NordVPN, turn off Post-quantum encryption, Stay invisible on LAN and VPN bypass prevention in its app on the iPhone, then try again. Otherwise stay on USB.") from None
             if rsd.udid != udid:
                 raise RuntimeError("Connected iPhone does not match the selected device.")
             if service is not None:
@@ -494,6 +545,8 @@ class Bridge:
                    "location": location, "active": False, "valid": True, "target": None}
         self.session = session
         session["watcher"] = asyncio.create_task(self.watch_session(session))
+        if session["connection"] == "wifi":
+            session["awake"] = asyncio.create_task(self.keep_awake(rsd))
         return session
 
     def session_usable(self, session):
@@ -529,11 +582,30 @@ class Bridge:
         async with self.lock:
             await self.fail_session(session, "iPhone connection ended. Location state is unknown; reconnect to restore it.")
 
+    async def keep_awake(self, rsd):
+        """Ask the iPhone not to sleep while it holds a location over Wi-Fi.
+        The screen still locks. Best effort: a refusal must not end a working location session."""
+        while True:
+            service = PowerAssertionService(rsd)
+            try:
+                while True:
+                    async with asyncio.timeout(WIFI_ACK_TIMEOUT):
+                        async with service.create_power_assertion("AMDPowerAssertionTypeWirelessSync", "Wraith", AWAKE_SECONDS):
+                            pass
+                    await asyncio.sleep(AWAKE_RENEW_SECONDS)
+            except Exception as error:
+                logging.warning("The iPhone did not accept the request to stay awake: %s", explain(error))
+            finally:
+                with suppress(Exception):
+                    await asyncio.wait_for(service.close(), 2)
+            await asyncio.sleep(AWAKE_RENEW_SECONDS)
+
     async def apply_target(self, session, target):
         # The pinned selector has only latitude/longitude, no timestamp argument.
         # The time below records the awaited reply, never a measured GPS fix.
+        patient = session.get("active") and session.get("connection") == "wifi"
         await asyncio.wait_for(session["location"].set(target["latitude"], target["longitude"]),
-                               timeout=self.acknowledgement_timeout)
+                               timeout=self.wifi_acknowledgement_timeout if patient else self.acknowledgement_timeout)
         if not self.session_usable(session) or session.get("target") is not target:
             raise ConnectionError("iPhone connection ended before the location acknowledgement was accepted.")
         target["refreshCount"] += 1
@@ -590,7 +662,7 @@ class Bridge:
         if not session:
             return
         session["valid"] = False
-        tasks = [session[name] for name in ("watcher", "refresher")
+        tasks = [session[name] for name in ("watcher", "refresher", "awake")
                  if session.get(name) and session[name] is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
@@ -639,7 +711,7 @@ class Bridge:
                 if service is not None:
                     # The developer image is checked through the tunnel when a location is set.
                     await service.close()
-                    return {"ready": True, "message": "iPhone is reachable through Tailscale."}
+                    return {"ready": True, "message": "iPhone is reachable through its saved address."}
                 try:
                     return await self.prepare(params.get("udid"))
                 except OSError:
