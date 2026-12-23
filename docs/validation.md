@@ -7,12 +7,16 @@ results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
 | Check | Result |
 | --- | --- |
-| `bash scripts/check.sh` | "All checks passed.": 260 unit tests pass, including the 40 iPhone helper tests, and the interface builds. |
+| `bash scripts/check.sh` | "All checks passed.": 316 tests pass with none skipped, including the iPhone helper's own tests, and the interface builds. |
 | `npm run test:renderer-session` | Passes with a fake phone in the real app window on Windows and Linux. |
 | Interface with a simulated iPhone | In a browser, a gate to gate flight and wandering start from the interface, and a recorded track loads with the travel mode it was saved with. A running flight keeps **Realistic motion** on and says why, and a track shorter than 20 km is refused in Fly. No page errors. |
 | Drive times | On 30 Chicago routes, the middle estimate is 0.98 of the median taxi time between 8 and 10 pm on weekdays (City of Chicago taxi trips, March to May 2025), up from 0.72 before. Late morning and midday taxis take longer: 0.81. Downtown routes still come out about 10% short and crosstown streets with fewer lights about 25% long. |
+| Rush hour | A Chicago drive from Midway Airport to Willis Tower is estimated at 26 min in light traffic, 30 at 8:30 am and 34 at 5:30 pm on a Wednesday. Over 40 simulated drives on each of 4 routes, playback stays within 4% of the estimate at 5 pm. The hourly figures are averages from Chicago and New York taxi trips; one drive can differ a lot, and O'Hare to the Loop at 7 am is far slower in the taxi data than here. |
+| Leave at and arrive by | In a browser with a simulated iPhone, a route scheduled for the next minute sent its first location within a second of that time and none before. A time too soon to reach is refused with the time you would have had to leave. Tests cover a phone that is missing at the start, a computer that sleeps through it, cancelling and restoring. |
+| Geoapify traffic | Checked only against made-up responses in Geoapify's documented format, not with a real key. |
 | Bike times | Checked against the median Divvy member ride on 16 station pairs in April 2026. Most estimates are still a little short. |
-| Real phone | The user tried it on an iPhone from Windows, running from source (December 2026). Which features they used was not recorded, so routes continuing after a drop, gate to gate flights and the new drive times are not confirmed on a phone. |
+| README pictures | Taken in the real app window on Windows with a simulated iPhone, separate settings and public landmarks. Planning, a drive, a trip with four legs, a gate to gate flight, **Arrive by** and **Check my setup** all worked there. **Find flights** found a real plane on the ground in Los Angeles. |
+| Real phone | The user tried 0.6.0 on an iPhone from Windows, running from source, and reported that it works well (December 2026). Which features they used was not recorded, so no single new feature is listed as confirmed on a phone. |
 | Release check | `scripts/release-notes.mjs --tag v0.6.0` matches package.json and CHANGELOG.md. |
 
 ## 0.5.2 (Windows x64)

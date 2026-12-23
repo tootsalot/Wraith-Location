@@ -1,17 +1,22 @@
 // Route motion model. Pure and seedable: the backend drives playback with it and
 // the renderer imports it to estimate durations before a route starts.
 import { MPS_PER_MPH, bearing, offsetPoint, pointAlong } from './geo.mjs';
+import { roadLoad, trafficLevels } from './traffic.mjs';
 
 // Driving pace. Clear freeways flow at about the posted limit once slower traffic is averaged
 // in, and streets with frequent lights flow well below it: parking, crossings and other cars
 // all cost speed between the lights. DRIVE_VARIATION_MPH is how far a driver's own pace wanders.
 export const DRIVE_VARIATION_MPH = 6;
 const STREET_MAX_MPS = 24.7; // Above 55 mph a road is a freeway or highway without lights.
-const STREET_PIECE_METERS = 400, SIGNAL_DENSITY_METERS = 800;
+const STREET_PIECE_METERS = 400, HIGHWAY_PIECE_METERS = 2000, SIGNAL_DENSITY_METERS = 800;
 const STREET_FLOW = 0.95, FLOW_LOSS_PER_SIGNAL = 0.03, MIN_STREET_FLOW = 0.7;
 // Turning at a junction without lights: a stop sign, or a gap in traffic to wait for.
 const GIVE_WAY_CHANCE = 0.5, GIVE_WAY_SECONDS = [2, 12];
 const ASSUMED_SIGNALS_PER_KM = 1.5; // Where the routing service gave no signal data.
+// Congested traffic also bunches: a driver's pace wanders more as it slows.
+const BUNCHING = 2;
+// Traffic levels change slowly, so they are looked up again after this much of a drive.
+const LEVELS_MS = 60_000, FORECAST_SECONDS = 300;
 export const CONSTANT_SPEED_MPH = 45;
 // Assumed limit where neither the routing service nor a recording gives a speed.
 export const UNKNOWN_ROAD_MPH = 35;
@@ -139,7 +144,9 @@ export class Motion {
     this.distance = 0; this.speed = 0; this.dwell = 0; this.factor = 1; this.east = 0; this.north = 0;
     this.signalData = Array.isArray(profile?.signals);
     this.zones = buildZones(path, profile);
-    if (this.mode === 'drive') this.zones = this.splitStreets(profile);
+    if (this.mode === 'drive') this.zones = this.splitRoads(profile);
+    // Epoch time on the road, for rush hour. Null drives in light traffic at any hour.
+    this.clock = options.departAt ?? null;
     this.turns = this.spec.lateral ? findTurns(path) : [];
     this.stops = this.buildStops(profile);
     this.zoneIndex = 0; this.turnIndex = 0; this.stopIndex = 0;
@@ -147,23 +154,37 @@ export class Motion {
   get done() { return this.distance >= this.path.distanceMeters; }
   between(min, max) { return min + (max - min) * this.random(); }
   gaussian() { return Math.sqrt(-2 * Math.log(1 - this.random())) * Math.cos(2 * Math.PI * this.random()); }
-  // Streets become short pieces that each know the share of the limit cars average between
-  // lights there. This is the one place that sets normal driving pace.
-  splitStreets(profile) {
+  // Roads become short pieces. Streets know the share of the limit cars average between lights
+  // there, and every piece knows how strongly rush hour slows it. This is the one place that
+  // sets normal driving pace.
+  splitRoads(profile) {
+    const valueAt = spans => {
+      let i = 0;
+      return at => {
+        while (i < spans.length - 1 && this.path.cumulative[spans[i][1]] <= at) i++;
+        const span = spans[i];
+        return span && at >= this.path.cumulative[span[0]] && at <= this.path.cumulative[span[1]] ? span[2] : null;
+      };
+    };
+    const density = valueAt(profile?.density || []), heavy = valueAt(profile?.heavy || []);
     const signals = this.signalData ? profile.signals.map(index => this.path.cumulative[index]).sort((a, b) => a - b) : null;
     let first = 0, end = 0;
     return this.zones.flatMap(zone => {
-      if (zone.recorded || (zone.limitMps ?? 0) > STREET_MAX_MPS) return [zone];
-      const count = Math.ceil((zone.to - zone.from) / STREET_PIECE_METERS), length = (zone.to - zone.from) / count;
+      // A recorded track's speeds already include whatever traffic there was.
+      if (zone.recorded) return [zone];
+      const highway = (zone.limitMps ?? 0) > STREET_MAX_MPS;
+      const count = Math.ceil((zone.to - zone.from) / (highway ? HIGHWAY_PIECE_METERS : STREET_PIECE_METERS)), length = (zone.to - zone.from) / count;
       return Array.from({ length: count }, (_, i) => {
         const from = zone.from + i * length, to = i === count - 1 ? zone.to : from + length, middle = (from + to) / 2;
+        const piece = { ...zone, from, to, highway, load: roadLoad(density(middle)) * (heavy(middle) ?? 1) };
+        if (highway) return piece;
         let perKm = ASSUMED_SIGNALS_PER_KM;
         if (signals) {
           while (signals[first] < middle - SIGNAL_DENSITY_METERS) first++;
           while (signals[end] <= middle + SIGNAL_DENSITY_METERS) end++;
           perKm = (end - first) / (2 * SIGNAL_DENSITY_METERS / 1000);
         }
-        return { ...zone, from, to, flow: Math.max(MIN_STREET_FLOW, STREET_FLOW - FLOW_LOSS_PER_SIGNAL * perKm) };
+        return { ...piece, flow: Math.max(MIN_STREET_FLOW, STREET_FLOW - FLOW_LOSS_PER_SIGNAL * perKm) };
       });
     });
   }
@@ -210,10 +231,20 @@ export class Motion {
     }
     return stops;
   }
-  setOptions({ realistic, topSpeedMph } = {}) {
+  setOptions({ realistic, topSpeedMph, departAt } = {}) {
     if (realistic != null) this.realistic = Boolean(realistic);
     if (topSpeedMph != null) this.topSpeedMps = clampSpeedMph(this.mode, topSpeedMph) * MPS_PER_MPH;
+    if (departAt !== undefined) this.clock = departAt;
   }
+  // Keeps rush hour in step with the real time after a pause. Does nothing in light traffic.
+  setClock(ms) { if (this.clock != null) this.clock = ms; }
+  levelsNow() {
+    if (this.clock == null) return trafficLevels(null);
+    if (!this.levels || Math.abs(this.clock - this.levelsAt) > LEVELS_MS) { this.levels = trafficLevels(this.clock); this.levelsAt = this.clock; }
+    return this.levels;
+  }
+  // How many times longer this stretch takes than in light traffic.
+  slowdown(zone, levels = this.levelsNow()) { return zone?.load ? 1 + (levels[zone.highway ? 'highway' : 'street'] - 1) * zone.load : 1; }
   // Resume from standstill after a pause or reconnect.
   halt() { this.speed = 0; }
   zoneAt(distance) {
@@ -225,12 +256,13 @@ export class Motion {
     while (lo < hi) { const mid = (lo + hi) >>> 1; if (this.zones[mid].to <= distance) lo = mid + 1; else hi = mid; }
     return this.zones[lo];
   }
-  cruiseFor(zone, factor = this.factor) {
+  cruiseFor(zone, factor = this.factor, slowdown = this.slowdown(zone)) {
     const top = this.topSpeedMps;
     if (zone?.recorded && zone.limitMps != null) return Math.max(0.5, Math.min(top, zone.limitMps * (1 + 0.1 * (factor - 1))));
     if (this.mode === 'drive') {
-      const pace = (zone?.limitMps ?? UNKNOWN_ROAD_MPH * MPS_PER_MPH) * (zone?.flow ?? 1);
-      return Math.min(top, Math.max(pace / 2, pace + DRIVE_VARIATION_MPH * MPS_PER_MPH * (factor - 1)));
+      const pace = (zone?.limitMps ?? UNKNOWN_ROAD_MPH * MPS_PER_MPH) * (zone?.flow ?? 1) / slowdown;
+      const variation = DRIVE_VARIATION_MPH * MPS_PER_MPH * (1 + BUNCHING * Math.max(0, slowdown - 1));
+      return Math.min(top, Math.max(pace / 2, pace + variation * (factor - 1)));
     }
     const [low, high] = this.spec.cruise;
     const ratio = low + (high - low) * Math.min(1, Math.max(0, (factor - 0.75) / 0.75));
@@ -268,6 +300,7 @@ export class Motion {
     let remaining = seconds;
     while (remaining > 1e-9 && !this.done) {
       const h = Math.min(0.25, remaining); remaining -= h;
+      if (this.clock != null) this.clock += h * 1000;
       this.updateNoise(h);
       if (this.dwell > 0) { this.dwell = Math.max(0, this.dwell - h); this.speed = 0; continue; }
       const target = Math.min(this.cruiseFor(this.zoneAt(this.distance)), this.allowedSpeed());
@@ -275,7 +308,7 @@ export class Motion {
       let next = this.distance + this.speed * h;
       while (this.stops[this.stopIndex] && this.stops[this.stopIndex].at < this.distance - 0.01) this.stopIndex++;
       const stop = this.stops[this.stopIndex];
-      if (stop && next >= stop.at - 0.3) { next = Math.max(this.distance, stop.at); this.speed = 0; this.dwell = stop.dwell; this.stopIndex++; }
+      if (stop && next >= stop.at - 0.3) { next = Math.max(this.distance, stop.at); this.speed = 0; this.dwell = stop.dwell * this.slowdown(this.findZone(stop.at)); this.stopIndex++; }
       this.distance = Math.min(total, next);
     }
     if (this.done) { this.speed = 0; this.dwell = 0; }
@@ -294,33 +327,33 @@ export class Motion {
       point: jitter && !this.done ? offsetPoint(exact, this.east, this.north) : exact,
     };
   }
-  // The part of remainingSeconds spent standing still at lights and crossings.
-  remainingWaitSeconds() {
-    if (!this.realistic) return 0;
-    let seconds = this.dwell;
-    for (let i = this.stopIndex; i < this.stops.length; i++) if (this.stops[i].at >= this.distance) seconds += this.stops[i].dwell;
-    return seconds;
-  }
-  remainingSeconds() {
+  // Time left, and the part of it spent standing still at lights and junctions. Goes through the
+  // rest of the route in order, because rush hour may start or end on the way.
+  remaining() {
     const d = this.distance, total = this.path.distanceMeters;
-    if (!this.realistic) return (total - d) / this.topSpeedMps;
+    if (!this.realistic) return { seconds: (total - d) / this.topSpeedMps, waitSeconds: 0 };
     const { accel, decel } = this.spec, recovery = 1 / accel + 1 / decel;
-    let seconds = this.remainingWaitSeconds();
-    for (const zone of this.zones) {
-      const length = Math.min(zone.to, total) - Math.max(zone.from, d);
-      if (length > 0) seconds += length / this.cruiseFor(zone, 1);
+    let seconds = this.dwell, waitSeconds = this.dwell, turn = this.turnIndex, stop = this.stopIndex;
+    let levels = this.levelsNow(), levelsUntil = FORECAST_SECONDS;
+    for (let i = this.zoneIndex; i < this.zones.length; i++) {
+      const zone = this.zones[i], to = Math.min(zone.to, total), length = to - Math.max(zone.from, d);
+      if (this.clock != null && seconds > levelsUntil) { levels = trafficLevels(this.clock + seconds * 1000); levelsUntil = seconds + FORECAST_SECONDS; }
+      const slowdown = this.slowdown(zone, levels), cruise = this.cruiseFor(zone, 1, slowdown);
+      if (length > 0) seconds += length / cruise;
+      for (; turn < this.turns.length && this.turns[turn].at < to; turn++) {
+        const v = this.turnSpeed(this.turns[turn]);
+        if (this.turns[turn].at >= d && v < cruise) seconds += (cruise - v) ** 2 / (2 * cruise) * recovery;
+      }
+      for (; stop < this.stops.length && this.stops[stop].at < to; stop++) {
+        if (this.stops[stop].at < d) continue;
+        const wait = this.stops[stop].dwell * slowdown;
+        waitSeconds += wait; seconds += wait + cruise / 2 * recovery;
+      }
     }
-    for (let i = this.turnIndex; i < this.turns.length; i++) {
-      const turn = this.turns[i]; if (turn.at < d) continue;
-      const cruise = this.cruiseFor(this.findZone(turn.at), 1), v = this.turnSpeed(turn);
-      if (v < cruise) seconds += (cruise - v) ** 2 / (2 * cruise) * recovery;
-    }
-    for (let i = this.stopIndex; i < this.stops.length; i++) {
-      const stop = this.stops[i]; if (stop.at < d) continue;
-      seconds += this.cruiseFor(this.findZone(stop.at), 1) / 2 * recovery;
-    }
-    return seconds;
+    return { seconds, waitSeconds };
   }
+  remainingWaitSeconds() { return this.remaining().waitSeconds; }
+  remainingSeconds() { return this.remaining().seconds; }
 }
 
 // Flight model. Each leg between stops is one flight: wait at the gate, taxi out, hold
@@ -346,6 +379,8 @@ const CLIMB_OUT_METERS = 35000, APPROACH_METERS = 90000, FINAL_METERS = 45000, F
 // About 35,000 ft, climbing 78 m and descending 52 m (3 degrees) per kilometre.
 const CRUISE_ALTITUDE_METERS = 10700, CLIMB_GRADIENT = 0.078, DESCENT_GRADIENT = 0.052;
 const FLIGHT_STEP = 0.25, TABLE_STEP = 1;
+// Shared with playback that follows a real plane (flights.mjs).
+export const FLIGHT_LIMITS = Object.freeze({ TAXI_MPS, TAXI_ACCEL, TAXI_DECEL, ROLL_ACCEL, ROTATE_MPS, CLIMB_ACCEL, CLIMB_GRADIENT, DESCENT_GRADIENT, APPROACH_MPS, BRAKE_DECEL, ROLLOUT_METERS, ROLLOUT_MPS, HOLD_SHORT_METERS, TOUCHDOWN_METERS });
 
 export const FLIGHT_PHASES = Object.freeze({
   boarding: 'At the gate', taxiing: 'Taxiing', holding: 'Waiting for takeoff', parking: 'Waiting for a gate', takeoff: 'Taking off',
@@ -539,6 +574,7 @@ export class FlightMotion {
     if (!this.realistic) return (total - d) / this.topSpeedMps;
     return this.table.times.at(-1) - this.timeAt(d) + this.remainingWaitSeconds();
   }
+  remaining() { return { seconds: this.remainingSeconds(), waitSeconds: this.remainingWaitSeconds() }; }
 }
 
 // Playback for a route: flights get the flight model, everything else the road model.
@@ -559,7 +595,8 @@ export function estimateTrip(path, profile, options) {
   let seconds = 0, waitSeconds = 0;
   for (let i = 0; i < runs; i++) {
     if (i) motion.stops = motion.buildStops(profile);
-    seconds += motion.remainingSeconds() / runs; waitSeconds += motion.remainingWaitSeconds() / runs;
+    const run = motion.remaining();
+    seconds += run.seconds / runs; waitSeconds += run.waitSeconds / runs;
   }
   return { seconds, waitSeconds, gateSeconds };
 }

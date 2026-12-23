@@ -37,13 +37,22 @@ https://tile.openstreetmap.org under its usage policy; no offline tile downloads
 prefetching are implemented. Attribution remains visible on the map.
 
 Airport terminals, gates, taxiways and runways ship with Wraith in
-resources/airports/airports.bin, so nothing about a flight is looked up online. The file is
+resources/airports/airports.bin, so planning a flight looks nothing up online. The file is
 a database derived from OpenStreetMap through Overture Maps (https://overturemaps.org) and
 is available under the Open Database License (ODbL) 1.0:
 https://opendatacommons.org/licenses/odbl/1-0/. © OpenStreetMap contributors, Overture Maps
 Foundation. The Overture release is in resources/airports/provenance.json, and
 scripts/build-airports.py makes the file and describes its format. The list of airports with
 airline flights comes from OurAirports (https://ourairports.com/data/), which is public domain.
+
+Following a real flight uses adsb.lol (https://www.adsb.lol), a community network of ADS-B
+receivers, and only when the user presses Find flights or starts a route that follows one.
+Positions come from api.adsb.lol and are available under the ODbL 1.0:
+https://opendatacommons.org/licenses/odbl/1-0/. Wraith shows "Flights by adsb.lol" on the map
+meanwhile. Without a key, adsb.lol allows 500 requests a day for each internet connection.
+The list of airports each flight number serves comes from vrs-standing-data.adsb.lol, adsb.lol's
+copy of Virtual Radar Server's standing data (https://github.com/vradarserver/standing-data),
+which is CC0 1.0.
 
 Place search uses Photon's public demonstration API for moderate, manually submitted
 requests. Photon is Apache-2.0; underlying OpenStreetMap data is ODbL. The endpoint is

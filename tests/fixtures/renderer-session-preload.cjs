@@ -48,6 +48,11 @@ contextBridge.exposeInMainWorld('wraith', {
   getState: async () => snapshot(),
   setConnection: async connection => { calls.push({method: 'setConnection', connection}); state.preferences.connection = connection; state.devices = state.devices.map(d => ({...d, connection})); if (state.session) state.session.connection = connection; return publish(); },
   switchToWifi: async deviceId => { calls.push({method: 'switchToWifi', deviceId}); if (switchError) { const message = switchError; switchError = null; throw new Error(message); } state.preferences.connection = 'wifi'; state.devices = state.devices.map(d => ({...d, connection: 'wifi'})); if (state.session) state.session.connection = 'wifi'; return publish(); },
+  checkWifiSetup: async value => { calls.push({method: 'checkWifiSetup', ...value}); return [
+    {ok: true, title: 'Nord Meshnet is on', text: 'This computer can use it to look for your phone.'},
+    {ok: false, title: 'Nothing answered at 100.64.0.2', text: 'Unlock the iPhone. Check that it is on Wi-Fi, that Tailscale or Meshnet is on, and that this is the address its app shows. With Nord, Stay invisible on LAN also causes this.'},
+    {ok: null, title: 'Check three NordVPN settings on the iPhone', text: 'Post-quantum encryption, Stay invisible on LAN and VPN bypass prevention must all be off. Wraith can\'t see them from here. With VPN bypass prevention on, the iPhone can answer but never take a location.'},
+  ]; },
   connectWifi: async value => { calls.push({method: 'connectWifi', ...value}); return publish(); },
   getRoute: async () => plannedRoute || null,
   planRoute: async value => {

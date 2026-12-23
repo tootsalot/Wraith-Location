@@ -195,13 +195,18 @@ export class IosAdapter {
     const devices = await this.request('discover', {connection: this.connection || 'usb', ...(this.connection === 'wifi' ? this.tailscaleParams() : {})});
     return devices.filter((device) => device.platform === 'ios' && device.connection === (this.connection || 'usb'));
   }
-  async prepareWifi(device) {
-    const tailscale = this.tailscaleParams(device.serial);
-    const enabled = await this.enableWifi(device);
+  // Looks for one paired iPhone over Wi-Fi, whatever connection is chosen, and changes nothing.
+  async findOnWifi(serial) {
+    const tailscale = this.tailscaleParams(serial);
     // A timeout here would end the helper and the live USB location with it, so allow
     // more than the helper's own limits for the Tailscale and local searches together.
     const devices = await this.request('discover', {connection: 'wifi', ...tailscale}, tailscale.tailscale ? 30000 : 15000);
-    const found = devices.find(item => item.id === device.id && item.connection === 'wifi');
+    return devices.find(item => item.connection === 'wifi' && (!serial || item.id === `ios:${serial}`)) || null;
+  }
+  async prepareWifi(device) {
+    const tailscale = this.tailscaleParams(device.serial);
+    const enabled = await this.enableWifi(device);
+    const found = await this.findOnWifi(device.serial);
     const wireless = found?.state === 'ready' ? found : null;
     if (!wireless && tailscale.tailscale) {
       if (!enabled?.tailscale) throw new Error('This iPhone helper is older than Wraith and cannot use Tailscale or Meshnet. Run npm run runtime:ios, then restart Wraith.');

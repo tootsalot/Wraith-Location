@@ -4,13 +4,15 @@ import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile, stat } from 'node:fs/promises';
 import { Store } from '../backend/store.mjs';
-import { RouteLibrary } from '../backend/library.mjs';
+import { RouteLibrary, UnfinishedRoute } from '../backend/library.mjs';
 import { MAX_GPX_BYTES } from '../backend/gpx.mjs';
 import { Controller } from '../backend/controller.mjs';
 import { Airports } from '../backend/airports.mjs';
 import { Router } from '../backend/routing.mjs';
+import { FlightTracker } from '../backend/flights.mjs';
 import { Geocoder, UNNAMED_LABELS } from '../backend/geocoder.mjs';
 import { Providers } from '../backend/providers.mjs';
+import { congestionFinder } from '../backend/congestion.mjs';
 import { needsComputerAwake } from '../backend/health.mjs';
 import { place } from '../backend/validation.mjs';
 import { IosAdapter } from '../backend/ios.mjs';
@@ -54,7 +56,7 @@ nativeTheme.on('updated', () => {
   }
 });
 let providers, geocoder;
-const allowedExternal = new Set(['github.com', 'developer.android.com', 'developer.apple.com', 'support.apple.com', 'www.openstreetmap.org', 'openstreetmap.org', 'photon.komoot.io', 'doronz88.github.io', 'www.geoapify.com', 'myprojects.geoapify.com', 'apidocs.geoapify.com']);
+const allowedExternal = new Set(['www.adsb.lol', 'github.com', 'developer.android.com', 'developer.apple.com', 'support.apple.com', 'www.openstreetmap.org', 'openstreetmap.org', 'photon.komoot.io', 'doronz88.github.io', 'www.geoapify.com', 'myprojects.geoapify.com', 'apidocs.geoapify.com']);
 // API keys are encrypted with the operating system's secure storage. Linux's
 // basic_text fallback is not real encryption, so treat it as unavailable.
 const secureStorage = {
@@ -96,9 +98,10 @@ async function boot() {
   const ios = new IosAdapter({ ...options, ...callbacks });
   const android = new AndroidAdapter({ ...options, ...callbacks });
   controller = new Controller({ adapters: { ios, android }, network: wifiStatus, store: new Store(path.join(app.getPath('userData'), 'settings.json')), library: new RouteLibrary(path.join(app.getPath('userData'), 'routes.json')),
-    router: new Router({ airports: new Airports(path.join(options.resourcesPath, 'airports', 'airports.bin')) }) });
+    unfinished: new UnfinishedRoute(app.getPath('userData')),
+    router: new Router({ airports: new Airports(path.join(options.resourcesPath, 'airports', 'airports.bin')) }), flights: new FlightTracker() });
   controller.on('state', state => {
-    const active = needsComputerAwake(state.session);
+    const active = needsComputerAwake(state.session) || Boolean(state.schedule);
     if (active && wakeLock == null) wakeLock = powerSaveBlocker.start('prevent-app-suspension');
     if (!active && wakeLock != null) { powerSaveBlocker.stop(wakeLock); wakeLock = null; }
     syncTheme(state.preferences.theme);
@@ -128,6 +131,7 @@ async function boot() {
   syncTheme(controller.state.preferences.theme);
   providers = new Providers({ path: path.join(app.getPath('userData'), 'providers.json'), secure: secureStorage, developmentKey: await developmentKey() });
   geocoder = new Geocoder({ providers });
+  controller.router.congestion = congestionFinder(providers, () => controller.state.preferences.rushHour !== false);
   await providers.load();
   controller.setProviders(providers.status(), providers.warning);
   providers.on('change', status => controller.setProviders(status));
@@ -137,6 +141,7 @@ async function boot() {
     getState: () => controller.snapshot(),
     switchToWifi: id => controller.switchToWifi(id),
     setConnection: value => controller.setConnection(value),
+    checkWifiSetup: value => controller.checkWifiSetup(value),
     connectWifi: value => controller.connectWifi(value),
     setTailscaleAddress: value => controller.setTailscaleAddress(value?.address, value?.platform),
     scanDevices: () => controller.scanDevices(),
@@ -145,7 +150,13 @@ async function boot() {
     stopLocation: () => controller.stopLocation(),
     getRoute: () => controller.getRoute(),
     planRoute: value => controller.planRoute(value),
+    findParking: value => controller.findParking(value),
+    continueUnfinished: value => controller.continueUnfinished(value),
+    discardUnfinished: () => controller.discardUnfinished(),
+    findFlights: value => controller.findFlights(value),
     startRoute: value => controller.startRoute(value),
+    scheduleRoute: value => controller.scheduleRoute(value),
+    cancelSchedule: () => controller.cancelSchedule(),
     pauseRoute: () => controller.pauseRoute(),
     resumeRoute: () => controller.resumeRoute(),
     startWander: value => controller.startWander(value),
@@ -246,12 +257,16 @@ async function finishQuit() {
   }
   if (controller.state.session?.status === 'active') {
     const restores = controller.state.preferences.restoreOnQuit;
-    const answer = await dialog.showMessageBox(window, { type: 'warning', message: 'Closing Wraith ends the location on your phone.', detail: `${restores ? 'Wraith will restore your real location first.' : 'Your phone may go back to its real location.'} To keep the location running, keep Wraith open. You can minimize it.`, buttons: ['Keep Wraith open', restores ? 'Restore and close' : 'Close'], defaultId: 0, cancelId: 0 });
+    const answer = await dialog.showMessageBox(window, { type: 'warning', message: 'Closing Wraith ends the location on your phone.', detail: `${restores ? 'Wraith will restore your real location first.' : 'Your phone may go back to its real location.'} ${controller.state.schedule ? 'Your scheduled route will not start either. ' : ''}To keep the location running, keep Wraith open. You can minimize it.`, buttons: ['Keep Wraith open', restores ? 'Restore and close' : 'Close'], defaultId: 0, cancelId: 0 });
+    if (answer.response !== 1) return;
+  }
+  if (controller.state.schedule && controller.state.session?.status !== 'active') {
+    const answer = await dialog.showMessageBox(window, { type: 'warning', message: 'Closing Wraith cancels your scheduled route.', detail: 'It starts only while Wraith is open. You can minimize it.', buttons: ['Keep Wraith open', 'Close'], defaultId: 0, cancelId: 0 });
     if (answer.response !== 1) return;
   }
   closing = true;
   if (controller.state.session && controller.state.preferences.restoreOnQuit) {
-    try { await controller.stopLocation(); }
+    try { await controller.stopLocation({ keepRoute: true }); }
     catch (error) {
       const answer = await dialog.showMessageBox(window, { type: 'warning', message: 'The phone location has not been restored.', detail: `${error.message}\n\nReconnect your phone to restore it. Quitting now will keep this session marked for recovery.`, buttons: ['Keep Wraith open', 'Quit anyway'], defaultId: 0, cancelId: 0 });
       if (answer.response !== 1) return;

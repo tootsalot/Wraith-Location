@@ -129,14 +129,16 @@ export class AirportMap {
   }
   // The runway a plane would likely use for a heading. Wraith doesn't know the wind, so it
   // picks among the longer runways the direction that fits best, then the one nearest the gate.
-  runwayFor(heading, at, runways = this.runways) {
+  // `on` is a place on or in line with the runway a real plane used, which settles parallel ones.
+  runwayFor(heading, at, runways = this.runways, on = null) {
+    const spot = on && this.localPlace(on);
     const longest = Math.max(...runways.map(runway => runway.meters));
     const options = runways.filter(runway => runway.meters >= Math.min(longest, Math.max(MIN_RUNWAY_METERS, longest * 0.7))).flatMap(runway => [false, true].map(reverse => {
       const line = reverse ? runway.line.slice().reverse() : runway.line;
       const along = reverse ? runway.along.map(value => runway.meters - value).reverse() : runway.along;
       const first = this.nodes[line[0]], last = this.nodes[line.at(-1)];
       const direction = bearing(this.coordinate(first), this.coordinate(last));
-      return { line, along, meters: runway.meters, direction, name: runwayEnd(runway.ref, direction), off: angleBetween(direction, heading), away: length(at, first) };
+      return { line, along, meters: runway.meters, direction, name: runwayEnd(runway.ref, direction), off: angleBetween(direction, heading), away: spot ? offLine(spot, first, last) : length(at, first) };
     }));
     const best = Math.min(...options.map(option => option.off));
     return options.filter(option => option.off <= best + 10).sort((a, b) => a.away - b.away)[0];
@@ -177,7 +179,7 @@ export class AirportMap {
     const lead = park && this.leadIn(park);
     if (!lead) return null;
     const { cost, from } = this.walk(lead.ends, lead.ends.map(node => length(this.nodes[node], lead.point)));
-    const runway = this.runwayFor(heading, park, this.runways.filter(item => item.line.some(node => cost[node] < Infinity)));
+    const runway = this.runwayFor(heading, park, this.runways.filter(item => item.line.some(node => cost[node] < Infinity)), choice.on);
     const reached = runway.line.map((node, i) => ({ i, node, along: runway.along[i] })).filter(item => cost[item.node] < Infinity);
     // Only nodes a taxiway also uses are real ways on or off the runway.
     const joints = reached.filter(item => this.edges[item.node].some(([next]) => !runway.line.includes(next)));
@@ -199,6 +201,9 @@ export class AirportMap {
     };
   }
 }
+
+// How far a point is from the endless line through a and b.
+const offLine = (point, a, b) => Math.abs((b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])) / length(a, b);
 
 const tidy = points => points.filter((point, i) => !i || length(point, points[i - 1]) >= 0.5);
 

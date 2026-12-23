@@ -17,12 +17,18 @@ limitations.
 | --- | --- | --- | --- |
 | Place search | Photon | Geoapify geocoding, falling back to Photon if Geoapify fails | 1 per search |
 | Dropped pin names | "Dropped pin" | The address, looked up when you set or save the pin | 1 per pin |
+| Typical traffic on drives | Every road slows as much as others like it | Roads that usually get busy slow the most | 2 for each drive between two stops; drives over about 250 miles are skipped |
 
-Wraith calls Geoapify only when you do something on purpose: submit a search, or
-set or save a pin. Nothing runs in the background, on a timer or while you drag a
+Wraith calls Geoapify only when you do something on purpose: submit a search,
+set or save a pin, or plan a drive. Nothing runs in the background, on a timer or while you drag a
 pin. Results aren't cached, so each action makes one fresh request. Checking a key
 when you add it uses 1 credit. A typical day of 20 searches and 10 named pins uses
-about 30 credits, about 1% of the free allowance.
+about 30 credits, about 1% of the free allowance; ten drives between two stops add 20.
+
+For a drive, while **Typical traffic** is on, Wraith asks Geoapify for the same trip with and without its typical traffic and
+compares the two. Geoapify doesn't say what time of day that traffic is for, so it only decides
+which roads slow most. Wraith uses the answer until you plan or load another route and never saves
+it, so a saved route goes back to slowing every road alike.
 
 ### Get a key
 
@@ -36,7 +42,7 @@ about 30 credits, about 1% of the free allowance.
 1. Open **Settings** and scroll to **Free API keys**.
 2. Paste the key into **Geoapify API key** and choose **Test and save**.
 3. Wraith checks the key with one request. If Geoapify accepts it, the key is saved
-   and search and pin names start using Geoapify.
+   and search, pin names and drives start using Geoapify.
 
 **Replace key** swaps in a different key and **Remove key** deletes it. Without a
 key, Wraith goes back to the free services.

@@ -6,12 +6,14 @@ import {
   createIcons, MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight,
   Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check,
   Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor,
-  ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock,
+  ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock, Route, SquareParking,
 } from 'lucide';
 import { createPreviewBridge } from './preview.js';
 import { measurePath, distanceBetween } from '../backend/geo.mjs';
 import { healthSummary, leaveChecks } from '../backend/health.mjs';
-import { MODES, FLIGHT_GATE_MINUTES, FLIGHT_PHASES, JUMP_WARN_METERS, TRAVEL_GUIDE, clampGateMinutes, clampSpeedMph, estimateTrip, guardSpeedMph, guideWarning } from '../backend/motion.mjs';
+import { departureFor } from '../backend/schedule.mjs';
+import { MODES, FLIGHT_GATE_MINUTES, FLIGHT_PHASES, JUMP_WARN_METERS, TRAVEL_GUIDE, clampGateMinutes, clampSpeedMph, guardSpeedMph, guideWarning } from '../backend/motion.mjs';
+import { MAX_STAY_MINUTES, MAX_TRIP_STOPS, estimateRoute, isTrip, stopMode, tripModes, singleFlight } from '../backend/trips.mjs';
 import { WANDER_RADIUS_METERS } from '../backend/validation.mjs';
 import { version } from '../package.json';
 
@@ -27,8 +29,8 @@ document.documentElement.classList.toggle('host-mac', detectedHost === 'mac');
 document.documentElement.classList.toggle('desktop-app', !isPreview);
 const api = window.wraith || createPreviewBridge();
 const dismissedWifi = new Set();
-const icons = { MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight, Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check, Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor, ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock };
-const modeIcons = { drive: 'car', bike: 'bike', walk: 'footprints', fly: 'plane' };
+const icons = { MapPin, Bookmark, Settings2, HelpCircle, ArrowUpRight, ArrowRight, Search, Plus, Minus, Crosshair, Smartphone, RefreshCw, ChevronDown, X, Check, Circle, Download, Pencil, Trash2, RotateCcw, LoaderCircle, Cable, Laptop, Monitor, ChevronLeft, Car, Bike, Footprints, Plane, LocateFixed, GripVertical, Upload, Navigation, Pause, Play, Library, Wifi, Clock, Route, SquareParking };
+const modeIcons = { drive: 'car', bike: 'bike', walk: 'footprints', fly: 'plane', trip: 'route' };
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 const icon = (name, cls = '') => `<i data-lucide="${name}" class="${cls}" aria-hidden="true"></i>`;
@@ -122,9 +124,13 @@ let currentView = 'map';
 let libraryTab = 'places';
 let locationMode = 'fixed';
 let routeStops = [], routePlan = null;
+// Following a real flight: the switch, the flights found and the one picked.
+let followFlight = false, foundFlights = null, pickedFlight = null, drawnPath = null;
 let routeLine = null, routeCasing = null, routeDot = null;
 const routeMarkers = [];
-let routeMode = 'drive', realisticMotion = true, routeSpeeds = { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes = FLIGHT_GATE_MINUTES.defaultMinutes;
+let routeMode = 'drive', settingsMode = null, realisticMotion = true, routeSpeeds = { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes = FLIGHT_GATE_MINUTES.defaultMinutes;
+// When the route starts: now, or at a time to leave or arrive.
+let startWhen = 'now', whenTime = '';
 let wanderRadius = WANDER_RADIUS_METERS.defaultMeters, wanderCircle = null;
 let preferencesApplied = false, lastRouteId = null, lastLocked = false, draggedStop = null;
 let planPath = null, estimateCache = null, tickCache = null;
@@ -169,6 +175,8 @@ $('#app').innerHTML = `
         <div id="wifi-prompt" class="wifi-prompt" hidden><strong>Switch to Wi-Fi?</strong><p>Your phone is working over USB and this computer has Wi-Fi. Keep both on the same network and leave the cable connected until Wraith confirms.</p><p id="wifi-prompt-android" hidden>This enables network debugging on Android. Use a trusted network; restart the phone to turn it off.</p><div><button id="wifi-prompt-switch" class="secondary-button compact">Switch to Wi-Fi</button><button id="wifi-prompt-dismiss" class="text-button">Stay on USB</button></div></div>
         <div class="location-modes" role="group" aria-label="Location type"><button data-location-mode="fixed" aria-pressed="true">Place</button><button data-location-mode="route" aria-pressed="false">Route</button><button data-location-mode="wander" aria-pressed="false">Wander</button></div>
 
+        <div id="unfinished" class="wifi-prompt" hidden><strong id="unfinished-title"></strong><p id="unfinished-note"></p><div><button id="unfinished-continue" class="secondary-button compact">Continue</button><button id="unfinished-discard" class="text-button">Discard</button></div></div>
+
         <section id="place-section" class="panel-section" aria-labelledby="destination-label">
           <div class="section-heading"><h2 id="destination-label">Location</h2><button id="save-button" class="icon-button" aria-label="Save selected place" title="Save place" disabled>${icon('bookmark')}</button></div>
           <div id="destination-summary"></div>
@@ -180,25 +188,41 @@ $('#app').innerHTML = `
 
         <section id="route-controls" class="panel-section" hidden>
           <div class="travel-modes" role="group" aria-label="Travel mode">${Object.entries(MODES).map(([mode, spec]) => `<button data-travel-mode="${mode}" aria-pressed="false">${icon(modeIcons[mode])}<span>${spec.label}</span></button>`).join('')}</div>
+          <p id="mode-note" class="route-tip" hidden></p>
           <div class="section-heading"><h2>Stops</h2><button id="clear-route" class="text-button">Clear</button></div>
           <ol id="route-stops" class="route-stops"></ol>
-          <p class="route-tip">Click the map to add a stop, or choose a search result. For typed coordinates, press Add selected pin. Drag stops to reorder or move them.</p>
+          <p class="route-tip">Click the map to add a stop, or choose a search result. For typed coordinates, press Add selected pin. Drag stops to reorder or move them. To mix ways of travelling, choose one between two stops.</p>
           <div id="route-pin-slot"></div>
           <button id="add-route-stop" class="secondary-button">${icon('plus')} Add selected pin</button>
           <div id="route-summary" class="route-summary" hidden></div>
           <div class="route-plan-actions"><button id="plan-route" class="secondary-button">Plan route</button></div>
           <p id="route-provider" class="route-provider"></p>
-          <div class="motion-settings">
+          <div id="follow-settings" class="motion-settings" hidden>
+            <label class="setting-row"><span><strong>Follow a real flight</strong><small>Leave, fly and land with a real plane, a few minutes behind it.</small></span><input id="follow-toggle" type="checkbox" class="switch" /></label>
+            <div id="follow-options" hidden>
+              <form id="follow-form" class="follow-form"><input id="follow-number" maxlength="10" autocomplete="off" placeholder="Flight number, or leave empty" aria-label="Flight number" /><button type="submit" class="secondary-button compact">Find flights</button></form>
+              <div id="follow-results"></div>
+              <p class="settings-note">Your phone waits at the gate until the plane takes off. Planes often show up only 10 to 20 minutes before that. Flight data by <a href="https://www.adsb.lol" target="_blank" rel="noreferrer">adsb.lol</a> (ODbL).</p>
+            </div>
+            <button id="follow-stop" class="secondary-button" hidden>Fly without the real plane</button>
+          </div>
+          <div id="own-motion" class="motion-settings">
             <label class="setting-row"><span><strong>Realistic motion</strong><small id="realistic-note"></small></span><input id="realistic-toggle" type="checkbox" class="switch" /></label>
             <div class="speed-row"><label for="speed-slider" id="speed-label">Top speed</label><output id="speed-value" for="speed-slider"></output></div>
             <input id="speed-slider" class="speed-slider" type="range" />
             <p id="speed-note" class="settings-note"></p>
             <p id="speed-guide" class="settings-note guide-warning" hidden></p>
+            <label id="traffic-settings" class="setting-row" hidden><span><strong>Typical traffic</strong><small>Slows drives at busy times of day, going by your computer's clock. Not live traffic.</small></span><input id="traffic-toggle" type="checkbox" class="switch" /></label>
             <div id="gate-settings" hidden>
               <div class="speed-row"><label for="gate-slider">Gate wait</label><output id="gate-value" for="gate-slider"></output></div>
               <input id="gate-slider" class="speed-slider" type="range" min="${FLIGHT_GATE_MINUTES.min}" max="${FLIGHT_GATE_MINUTES.max}" step="5" />
               <p class="settings-note">The shortest time at the airport before each takeoff. Each flight adds a random extra of up to 40%. Apps that guess you are flying may look for 30 to 60 minutes there first.</p>
             </div>
+          </div>
+          <div id="when-settings" class="when-settings">
+            <div class="location-modes" role="group" aria-label="When to start"><button data-when="now">Now</button><button data-when="leave">Leave at</button><button data-when="arrive">Arrive by</button></div>
+            <input id="when-time" class="text-input" type="time" hidden />
+            <p id="when-note" class="settings-note" hidden></p>
           </div>
           <button id="route-play" class="primary-button" disabled>Start route</button>
           <p id="route-hint" class="action-hint">Add a start and destination, in order.</p>
@@ -267,6 +291,9 @@ $('#app').innerHTML = `
     <div class="location-modes" role="group" aria-label="Connection method"><button data-connection="usb">USB cable</button><button data-connection="wifi">Wi-Fi</button></div>
     <p id="wifi-status" class="settings-note" role="status"></p>
     <div id="wifi-handoff" class="settings-group" hidden><button id="switch-to-wifi" class="primary-button">Switch to Wi-Fi</button><p class="settings-note">Your current location carries over: the new connection takes over before the old one closes. A running route pauses during the switch and continues once connected.</p><p id="wifi-android-note" class="settings-note" hidden>This enables Android network debugging on port 5555. Use a trusted network; restart the phone to turn it off.</p></div>
+    <div id="setup-check" class="settings-group"><h3>Check my setup</h3><p class="settings-note">Looks for the usual mistakes with Wi-Fi, Tailscale and Nord Meshnet. It changes nothing on your phone and can take half a minute.</p>
+      <ul id="setup-check-list" class="leave-list check-list" hidden></ul><p id="setup-check-status" class="settings-note" role="status"></p>
+      <div class="button-row"><button id="setup-check-run" class="secondary-button compact">Check my setup</button><button id="setup-check-address" type="button" class="text-button">Phone address in Settings</button><a class="text-button" href="https://github.com/tootsalot/Wraith-Location/blob/main/SETUP.md#connect-over-wi-fi" target="_blank" rel="noreferrer">Wi-Fi guide</a></div></div>
     <div id="leave-checks" class="settings-group" hidden><h3>Before you leave</h3><ul id="leave-list" class="leave-list"></ul></div>
     <details id="wifi-manual"><summary>Manual setup and troubleshooting</summary>
     <label class="field-label" for="wifi-phone">Your phone</label><select id="wifi-phone" class="text-input"><option value="ios">iPhone (iOS 17.4 or later)</option><option value="android">Android (Android 11 or later)</option></select>
@@ -312,14 +339,14 @@ $('#app').innerHTML = `
       </div>
     </div>
     <div class="settings-group"><h3>Location sessions</h3><label class="setting-row"><span><strong>Continue routes by themselves</strong><small>After a lost connection, sleep or slow updates, a route continues from where it stopped once your phone answers steadily. After 10 minutes it waits for you to press Resume.</small></span><input id="auto-resume-preference" type="checkbox" class="switch" /></label><label class="setting-row"><span><strong>Restore on quit</strong><small>Wraith tries to stop location simulation before it closes. Keep the phone connected.</small></span><input id="restore-preference" type="checkbox" class="switch" /></label></div>
-    <form id="tailscale-form" class="settings-group" novalidate><h3>Phone over Tailscale or Nord Meshnet (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. Use one of them on both devices, signed in to the same account or tailnet, and turn the other off.</p><label class="field-label" for="tailscale-phone">Your phone</label><select id="tailscale-phone" class="text-input"><option value="ios">iPhone</option><option value="android">Android</option></select><p id="tailscale-note" class="settings-note"></p><label class="field-label" for="tailscale-address">Phone's Tailscale or Meshnet address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
+    <form id="tailscale-form" class="settings-group" novalidate><h3>Phone over Tailscale or Nord Meshnet (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. Use one of them on both devices, signed in to the same account or tailnet, and turn the other off.</p><label class="field-label" for="tailscale-phone">Your phone</label><select id="tailscale-phone" class="text-input"><option value="ios">iPhone</option><option value="android">Android</option></select><p id="tailscale-note" class="settings-note"></p><label class="field-label" for="tailscale-address">Phone's Tailscale or Meshnet address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-check" type="button" class="secondary-button compact">Check my setup</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
     <div class="settings-group"><h3>Device tools</h3><div id="runtime-status"></div><button id="install-runtime" class="secondary-button">${icon('download')} Prepare device tools</button><p class="settings-note">First-time preparation may need an internet connection.</p></div>
     <form id="provider-form" class="settings-group"><h3>Place search</h3><label class="field-label" for="provider-url">Photon-compatible endpoint</label><input id="provider-url" class="text-input" type="url" required placeholder="https://photon.komoot.io/api/" /><p class="settings-note">Search runs only when you submit. Map tiles come from OpenStreetMap. With a Geoapify key, search uses Geoapify and falls back to this endpoint.</p><div class="button-row"><button type="submit" class="secondary-button compact">Save endpoint</button><button id="reset-provider" type="button" class="text-button">Reset</button></div></form>
     <div class="settings-group"><h3>Free API keys</h3>
-      <p class="settings-note keys-intro">Optional. Wraith works without a key. A free <a href="https://www.geoapify.com/" target="_blank" rel="noreferrer">Geoapify</a> key gives better place search and real names for dropped pins.</p>
+      <p class="settings-note keys-intro">Optional. Wraith works without a key. A free <a href="https://www.geoapify.com/" target="_blank" rel="noreferrer">Geoapify</a> key gives better place search, real names for dropped pins, and which roads on a drive usually get busy.</p>
       <div id="geoapify-status"></div>
       <form id="geoapify-form" class="key-form"><label class="field-label" for="geoapify-key">Geoapify API key</label><div class="key-input-row"><input id="geoapify-key" class="text-input" type="password" autocomplete="off" spellcheck="false" maxlength="64" placeholder="Paste your key" required /><button id="geoapify-save" type="submit" class="secondary-button compact">Test and save</button></div></form>
-      <p id="geoapify-help" class="settings-note">Create a free account at <a href="https://myprojects.geoapify.com/" target="_blank" rel="noreferrer">myprojects.geoapify.com</a>, add a project and copy its API key. The free plan includes 3,000 credits a day and needs no credit card; a search or a pin name uses 1 credit. Use your own key and don't share it. The key is stored only on this computer. Using Wraith for work counts as commercial use, which the free plan limits, so contact Geoapify or choose a paid plan.</p>
+      <p id="geoapify-help" class="settings-note">Create a free account at <a href="https://myprojects.geoapify.com/" target="_blank" rel="noreferrer">myprojects.geoapify.com</a>, add a project and copy its API key. The free plan includes 3,000 credits a day and needs no credit card; a search or a pin name uses 1 credit, and planning uses 2 for each drive between two stops. Use your own key and don't share it. The key is stored only on this computer. Using Wraith for work counts as commercial use, which the free plan limits, so contact Geoapify or choose a paid plan.</p>
     </div><div class="settings-footer">Wraith ${version}. Free and open source under GPL-3.0.</div>
   </dialog>
 
@@ -339,7 +366,14 @@ let marker = null;
 // Geoapify's free plan asks for its credit next to the map while a key is in use.
 const GEOAPIFY_CREDIT = 'Powered by <a href="https://www.geoapify.com/" target="_blank" rel="noreferrer">Geoapify</a>';
 let geoapifyCredited = false;
+const FLIGHT_CREDIT = 'Flights by <a href="https://www.adsb.lol" target="_blank" rel="noreferrer">adsb.lol</a>';
+let flightsCredited = false;
 function syncMapCredits() {
+  const followed = Boolean(state.route?.following);
+  if (followed !== flightsCredited) {
+    flightsCredited = followed;
+    if (followed) map.attributionControl.addAttribution(FLIGHT_CREDIT); else map.attributionControl.removeAttribution(FLIGHT_CREDIT);
+  }
   const wanted = Boolean(state.providers?.geoapify?.configured);
   if (wanted === geoapifyCredited) return;
   geoapifyCredited = wanted;
@@ -398,15 +432,17 @@ function acceptState(next) {
   const routeId = state.route?.id || null;
   if (routeId && routeId !== lastRouteId) {
     locationMode = state.route.kind === 'wander' ? 'wander' : 'route';
-    if (MODES[state.route.mode]) routeMode = state.route.mode;
+    if (MODES[state.route.mode] && state.route.kind !== 'trip') routeMode = state.route.mode;
     if (typeof state.route.realistic === 'boolean') realisticMotion = state.route.realistic;
-    if (Number.isFinite(state.route.topSpeedMph)) routeSpeeds[routeMode] = state.route.topSpeedMph;
+    if (state.route.kind === 'trip') routeSpeeds = { ...routeSpeeds, ...state.route.speeds };
+    else if (Number.isFinite(state.route.topSpeedMph)) routeSpeeds[routeMode] = state.route.topSpeedMph;
     if (Number.isFinite(state.route.gateMinutes)) gateMinutes = state.route.gateMinutes;
     if (Number.isFinite(state.route.radiusMeters)) wanderRadius = state.route.radiusMeters;
+    startWhen = 'now';
   }
   lastRouteId = routeId;
   // Stop markers become draggable again when a route arrives or is restored.
-  if (routeLocked() !== lastLocked) { lastLocked = routeLocked(); drawRoute(); }
+  if (routeFrozen() !== lastLocked) { lastLocked = routeFrozen(); drawRoute(); }
   const sessionPhone = state.devices.find((device) => device.id === state.session?.deviceId);
   // After a drop, go back to the phone that holds the location, unless the user picked another.
   if (selectedAsFallback && sessionPhone) { selectedDeviceId = sessionPhone.id; selectedAsFallback = false; }
@@ -415,7 +451,7 @@ function acceptState(next) {
     selectedAsFallback = Boolean(state.session) && !sessionPhone;
   }
   setupPlatform = state.preferences.phonePlatform || state.devices.find((device) => device.id === selectedDeviceId)?.platform || setupPlatform;
-  render();
+  render(); refreshFollowedPath();
   // Restore the preview pin for a fixed session; a route's moving point is not a place to keep.
   // A drifting place comes back at its exact anchor, not where the drift happens to be.
   if (!selectedPlace && state.session && !state.route && Number.isFinite(state.session.latitude) && Number.isFinite(state.session.longitude)) selectPlace({ ...state.session, ...state.session.anchor });
@@ -548,12 +584,23 @@ const shownSpeed = (mode, mph) => { const speed = clampSpeedMph(mode, mph); retu
 const speedText = mph => `${mph < 10 ? mph.toFixed(1).replace(/\.0$/, '') : Math.round(mph)} mph`;
 // A running or paused route owns the phone; an arrived route only holds the destination.
 const routeLocked = () => Boolean(state.route && state.session && state.route.status !== 'completed');
+// A scheduled route must stay as it was when its start was timed.
+const routeFrozen = () => routeLocked() || Boolean(state.schedule);
 // A held phone that lands somewhere far away in one step looks like a jump, not travel.
 const guarded = () => state.preferences?.travelGuardrails !== false;
+// The plane's end of a stop: its gate and where that is. A trip keeps its flights inside its legs.
+function flightEnd(index) {
+  const at = (route, i) => {
+    const flights = route.profile?.flights, end = flights?.[i]?.departure ?? flights?.[i - 1]?.arrival;
+    return end && { ...end, coordinate: route.coordinates[route.profile.legs[i]] };
+  };
+  if (routePlan?.kind !== 'trip') return routePlan ? at(routePlan, index) : null;
+  const legs = routePlan.legs.filter(leg => leg.mode === 'fly' && leg.from <= index && leg.to >= index);
+  return legs.length ? at(legs.at(-1), index - legs.at(-1).from) : null;
+}
 // Where a planned flight parks at a stop, such as "SMF gate B14, Terminal B". Null without an airport map.
 function flightStop(index) {
-  const flights = routePlan?.profile?.flights;
-  const end = flights?.[index]?.departure ?? flights?.[index - 1]?.arrival;
+  const end = flightEnd(index);
   return end ? [end.gate ? `${end.airport} gate ${end.gate}` : end.airport, end.terminal].filter(Boolean).join(', ') : null;
 }
 function jumpWarning(latitude, longitude, advice = 'Choose New route from here to travel there') {
@@ -572,28 +619,93 @@ function fitRoute() {
   if (routeLine) map.fitBounds(routeLine.getBounds(), { paddingTopLeft: [48, 48], paddingBottomRight: [72, 60 + dock], maxZoom: 16 });
 }
 function setRoutePlan(plan) {
+  if (plan?.id !== routePlan?.id) { foundFlights = null; pickedFlight = null; }
   routePlan = plan; estimateCache = null; tickCache = null;
   try { planPath = plan ? measurePath(plan.coordinates) : null; } catch { planPath = null; }
 }
-function routeEstimate() {
+const rushHour = () => state.preferences?.rushHour !== false;
+const FIVE_MINUTES = 5 * 60_000;
+const clockTime = ms => {
+  const at = new Date(ms), time = at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const days = Math.round((new Date(ms).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86_400_000);
+  return days === 0 ? time : days === 1 ? `${time} tomorrow` : `${time} on ${at.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}`;
+};
+// The next time the clock shows the chosen hour and minute, today or tomorrow.
+function chosenTime() {
+  const [hours, minutes] = whenTime.split(':').map(Number);
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return null;
+  const at = new Date();
+  at.setHours(hours, minutes, 0, 0);
+  if (at <= Date.now()) at.setDate(at.getDate() + 1);
+  return at.getTime();
+}
+// How long the planned route takes at the chosen time, and how much of that is traffic.
+function routeTiming() {
   if (!routePlan || !planPath) return null;
-  const mode = playbackMode(), top = shownSpeed(mode, routeSpeeds[mode] ?? MODES[mode].defaultMph), gate = clampGateMinutes(gateMinutes, guarded());
-  const key = `${routePlan.id}:${mode}:${realisticMotion}:${top}:${gate}`;
-  if (estimateCache?.key !== key) estimateCache = { key, trip: estimateTrip(planPath, routePlan.profile, { mode, realistic: realisticMotion, topSpeedMph: top, gateMinutes: gate }) };
-  return estimateCache.trip;
+  const trip = routePlan.kind === 'trip', mode = playbackMode(), gate = clampGateMinutes(gateMinutes, guarded());
+  const options = { realistic: realisticMotion, gateMinutes: gate, ...(trip ? { speeds: tripSpeeds() } : { mode, topSpeedMph: shownSpeed(mode, routeSpeeds[mode] ?? MODES[mode].defaultMph) }) };
+  const chosen = startWhen === 'now' ? null : chosenTime();
+  // Traffic barely changes in five minutes, so a waiting window doesn't estimate again each second.
+  const key = JSON.stringify([routePlan.id, options, rushHour(), startWhen, chosen ?? Math.floor(Date.now() / FIVE_MINUTES)]);
+  if (estimateCache?.key !== key) {
+    const estimate = departAt => estimateRoute(routePlan, { ...options, departAt: rushHour() ? departAt : null });
+    const leaveAt = startWhen === 'arrive' && chosen ? departureFor(at => estimate(at).seconds, chosen) : chosen;
+    const planned = estimate(leaveAt ?? Date.now());
+    const light = realisticMotion && rushHour() ? estimateRoute(routePlan, options) : planned;
+    estimateCache = { key, timing: { trip: planned, leaveAt, delaySeconds: planned.seconds - light.seconds } };
+  }
+  return estimateCache.timing;
 }
 // Recorded GPX tracks play in the selected mode; routed plans keep their network's mode.
-const playbackMode = () => routePlan && routePlan.provider !== 'gpx' && MODES[routePlan.mode] ? routePlan.mode : routeMode;
-function stopsChanged() { setRoutePlan(null); drawRoute(); renderRoute(); paintIcons(); }
+// A trip has a mode for each leg, so this is the one whose speed is being set, or the one moving now.
+function playbackMode() {
+  if (state.route?.kind === 'trip' && routeLocked()) return state.route.mode;
+  if (isMixed()) { const used = tripModes(routeStops, routeMode); return used.includes(settingsMode) ? settingsMode : used.find(mode => mode !== 'walk') ?? used[0]; }
+  return routePlan && routePlan.provider !== 'gpx' && MODES[routePlan.mode] ? routePlan.mode : routeMode;
+}
+const isMixed = () => routeStops.length > 1 && tripModes(routeStops, routeMode).length > 1;
+const tripSpeeds = () => Object.fromEntries(Object.keys(MODES).map(mode => [mode, shownSpeed(mode, routeSpeeds[mode] ?? MODES[mode].defaultMph)]));
+const isRecorded = () => routePlan?.provider === 'gpx';
+function stopsChanged() {
+  // Once every leg travels the same way again, it is the route's own mode.
+  const used = routeStops.length > 1 ? tripModes(routeStops, routeMode) : [];
+  if (used.length === 1) { routeMode = used[0]; for (const stop of routeStops) delete stop.mode; }
+  setRoutePlan(null); drawRoute(); renderRoute(); paintIcons(); }
 function addRouteStop(place) {
-  if (routeLocked()) return false;
-  if (routeStops.length >= 12) { notify('Routes can have up to 12 stops.', true); return false; }
-  routeStops.push({ latitude: place.latitude, longitude: place.longitude, label: place.label || 'Dropped pin' });
+  if (routeFrozen()) return false;
+  if (routeStops.length >= MAX_TRIP_STOPS) { notify(`Routes can have up to ${MAX_TRIP_STOPS} stops.`, true); return false; }
+  // A mixed trip goes on the way it was last travelling.
+  routeStops.push({ latitude: place.latitude, longitude: place.longitude, label: place.label || 'Dropped pin', ...(isMixed() ? { mode: stopMode(routeStops.at(-1), routeMode) } : {}) });
   stopsChanged(); return true;
 }
 function moveStop(from, to) {
   if (from === to || from < 0 || to < 0 || from >= routeStops.length || to >= routeStops.length) return;
   const [stop] = routeStops.splice(from, 1); routeStops.splice(to, 0, stop); stopsChanged();
+}
+function removeStop(index) {
+  const [stop] = routeStops.splice(index, 1);
+  // Without the place to leave the car, the drive goes all the way.
+  if (stop.parking && index && routeStops[index]?.mode === 'walk') routeStops[index].mode = stopMode(stop, routeMode);
+  stopsChanged();
+}
+// Turns one drive into walk, drive, walk. The parking places become ordinary stops, so they can be moved.
+async function addCarWalks(index) {
+  const from = routeStops[index - 1], to = routeStops[index];
+  if (routeStops.length + 2 > MAX_TRIP_STOPS) { notify(`Routes can have up to ${MAX_TRIP_STOPS} stops.`, true); return; }
+  const parked = routeStops[index - 2]?.parking && stopMode(from, routeMode) === 'walk' ? routeStops[index - 2] : null;
+  const found = await runOperation(async () => ({
+    // Leaving a place you walked to from the car means going back to that same car.
+    start: from.parking ? null : parked ?? await api.findParking(from),
+    end: to.parking ? null : await api.findParking(to),
+  }));
+  if (!found || routeStops[index] !== to || routeStops[index - 1] !== from) return;
+  const { start, end } = found, a = start ?? from, b = end ?? to;
+  if (distanceBetween([a.longitude, a.latitude], [b.longitude, b.latitude]) < 50) { notify('These stops share the same parking, so walk between them instead.', true); return; }
+  const spot = ({ latitude, longitude, label }, mode) => ({ latitude, longitude, label, mode, parking: true });
+  if (end) to.mode = 'walk';
+  routeStops.splice(index, 0, ...(start ? [spot(start, 'walk')] : []), ...(end ? [spot(end, 'drive')] : []));
+  if (!end) to.mode = 'drive';
+  stopsChanged();
 }
 // The wander circle follows the active wander, or the selected centre while planning one.
 function drawWander() {
@@ -613,24 +725,26 @@ function drawRoute() {
   if (locationMode !== 'route') return;
   if (routePlan) {
     // Unwrap longitudes so a flight across the date line draws as one continuous curve.
-    let shift = 0;
-    const latlngs = routePlan.coordinates.map(([lon, lat], i, all) => {
-      if (i) { const jump = lon - all[i - 1][0]; if (jump > 180) shift -= 360; else if (jump < -180) shift += 360; }
+    let shift = 0, previous = null;
+    const lines = (routePlan.legs ?? [routePlan]).map(leg => ({ walk: Boolean(routePlan.legs) && leg.mode === 'walk', latlngs: leg.coordinates.map(([lon, lat]) => {
+      if (previous != null) { const jump = lon - previous; if (jump > 180) shift -= 360; else if (jump < -180) shift += 360; }
+      previous = lon;
       return [lat, lon + shift];
-    });
+    }) }));
     // Colours come from CSS so the line follows the theme without redrawing.
-    routeCasing = L.polyline(latlngs, { className: 'route-casing', weight: 9, interactive: false }).addTo(map);
-    routeLine = L.polyline(latlngs, { className: 'route-line', weight: 5, interactive: false }).addTo(map);
+    routeCasing = L.featureGroup(lines.map(({ latlngs }) => L.polyline(latlngs, { className: 'route-casing', weight: 9, interactive: false }))).addTo(map);
+    routeLine = L.featureGroup(lines.map(({ latlngs, walk }) => L.polyline(latlngs, { className: `route-line${walk ? ' walk' : ''}`, weight: 5, interactive: false }))).addTo(map);
   }
-  const editable = !routeLocked();
+  const editable = !routeFrozen();
   routeStops.forEach((stop, index) => {
-    const parked = flightStop(index) && routePlan.coordinates[routePlan.profile.legs[index]];
-    const latlng = parked ? [parked[1], parked[0]] : index === 0 && routePlan ? [...routePlan.coordinates[0]].reverse() : index === routeStops.length - 1 && routePlan ? [...routePlan.coordinates.at(-1)].reverse() : [stop.latitude, stop.longitude];
+    const parked = flightEnd(index)?.coordinate, trip = routePlan?.kind === 'trip';
+    const latlng = trip && !parked ? [stop.latitude, stop.longitude] : parked ? [parked[1], parked[0]] : index === 0 && routePlan ? [...routePlan.coordinates[0]].reverse() : index === routeStops.length - 1 && routePlan ? [...routePlan.coordinates.at(-1)].reverse() : [stop.latitude, stop.longitude];
     const last = index === routeStops.length - 1 && routeStops.length > 1;
     const stopMarker = L.marker(latlng, { interactive: editable, draggable: editable, keyboard: false, title: editable ? `Stop ${index + 1}. Drag to move.` : `Stop ${index + 1}`, icon: L.divIcon({ className: `route-stop-marker${editable ? ' editable' : ''}${last ? ' destination' : ''}`, html: `<span>${index + 1}</span>`, iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(map);
     stopMarker.on('dragend', () => {
       const point = stopMarker.getLatLng().wrap();
-      routeStops[index] = { latitude: point.lat, longitude: point.lng, label: 'Dropped pin' };
+      const { parking, ...kept } = routeStops[index];
+      routeStops[index] = { ...kept, latitude: point.lat, longitude: point.lng, label: 'Dropped pin' };
       stopsChanged();
     });
     routeMarkers.push(stopMarker);
@@ -639,7 +753,7 @@ function drawRoute() {
 function renderSavedRoutes(busy) {
   const routes = state.savedRoutes || [];
   $('#saved-routes-count').textContent = routes.length;
-  setContent('#saved-routes', routes.length ? routes.map(route => `<div class="saved-place"><button class="saved-place-main" data-load-route="${esc(route.id)}" ${busy || routeLocked() ? 'disabled' : ''}>${icon(modeIcons[route.mode] || 'car')}<span><strong>${esc(route.name)}</strong><small>${MODES[route.mode]?.label || 'Drive'}, ${miles(route.distanceMeters)}, ${route.provider === 'gpx' ? 'GPX track' : `${route.stops} stops`}</small></span></button><div class="saved-place-actions"><button class="icon-button" data-rename-route="${esc(route.id)}" aria-label="Rename ${esc(route.name)}" title="Rename">${icon('pencil')}</button><button class="icon-button" data-delete-route="${esc(route.id)}" aria-label="Remove ${esc(route.name)}" title="Remove">${icon('trash-2')}</button></div></div>`).join('') : `<div class="saved-empty">${icon('upload')}<p>Save a planned route, or import a GPX file.</p></div>`);
+  setContent('#saved-routes', routes.length ? routes.map(route => `<div class="saved-place"><button class="saved-place-main" data-load-route="${esc(route.id)}" ${busy || routeFrozen() ? 'disabled' : ''}>${icon(modeIcons[route.mode] || 'car')}<span><strong>${esc(route.name)}</strong><small>${route.kind === 'trip' ? 'Trip' : MODES[route.mode]?.label || 'Drive'}, ${miles(route.distanceMeters)}, ${route.provider === 'gpx' ? 'GPX track' : `${route.stops} stops`}</small></span></button><div class="saved-place-actions"><button class="icon-button" data-rename-route="${esc(route.id)}" aria-label="Rename ${esc(route.name)}" title="Rename">${icon('pencil')}</button><button class="icon-button" data-delete-route="${esc(route.id)}" aria-label="Remove ${esc(route.name)}" title="Remove">${icon('trash-2')}</button></div></div>`).join('') : `<div class="saved-empty">${icon('upload')}<p>Save a planned route, or import a GPX file.</p></div>`);
   document.querySelectorAll('[data-load-route]').forEach(button => { button.onclick = async () => {
     const loaded = await runOperation(() => api.loadSavedRoute(button.dataset.loadRoute));
     if (loaded) { showLoadedRoute(loaded); setView('map'); }
@@ -648,14 +762,46 @@ function renderSavedRoutes(busy) {
   document.querySelectorAll('[data-delete-route]').forEach(button => { button.onclick = () => runOperation(() => api.deleteSavedRoute(button.dataset.deleteRoute), 'Route removed.'); });
   $('#save-route').disabled = busy || !routePlan || isPreview;
   $('#export-gpx').disabled = busy || !routePlan || isPreview;
-  $('#import-gpx').disabled = busy || routeLocked() || isPreview;
+  $('#import-gpx').disabled = busy || routeFrozen() || isPreview;
 }
 function showLoadedRoute(route) {
   setRoutePlan(route);
-  routeStops = route.waypoints.map(stop => ({ ...stop }));
+  routeStops = (route.stops ?? route.waypoints).map(stop => ({ ...stop }));
   if (MODES[route.mode]) routeMode = route.mode;
   locationMode = 'route';
   drawRoute(); render(); fitRoute();
+}
+// One real flight can be followed, on a Fly route or in a trip, between mapped airports.
+const canFollow = () => { const flight = singleFlight(routePlan)?.profile.flights[0]; return Boolean(flight?.departure && flight.arrival); };
+const following = () => routeLocked() ? Boolean(state.route.following) : followFlight && canFollow();
+function flightDetail(flight) {
+  if (flight.unseen) return 'Not heard yet. Wraith can wait at the gate for it.';
+  const where = flight.ground ? 'On the ground at your airport' : flight.leaving ? `In the air, ${miles(flight.meters)} out` : `In the air, ${miles(flight.meters)} from your airport`;
+  return flight.goes ? where : flight.listed ? `${where}. Usually flies ${flight.listed}, not your route.` : `${where}. Its route isn't listed.`;
+}
+function renderRealFlight(busy) {
+  const locked = routeLocked(), on = following(), fixed = busy || Boolean(state.schedule);
+  $('#follow-settings').hidden = locked ? !(on && state.route.flightPhase === 'boarding') : !tripModes(routeStops, routeMode).includes('fly') && playbackMode() !== 'fly';
+  $('#follow-settings .setting-row').hidden = locked;
+  $('#follow-toggle').checked = followFlight; $('#follow-toggle').disabled = fixed;
+  $('#follow-options').hidden = locked || !followFlight;
+  $('#follow-stop').hidden = !locked; $('#follow-stop').disabled = fixed;
+  $('#follow-form button').disabled = fixed || !canFollow();
+  // The other legs of a trip still use these.
+  $('#own-motion').hidden = on && (locked || routePlan.kind !== 'trip');
+  setContent('#follow-results', !routePlan ? '<p class="settings-note">Plan the route first.</p>' : !canFollow() ? '<p class="settings-note guide-warning">This needs one flight between two stops, each at an airport Wraith has a map for.</p>'
+    : foundFlights == null ? '' : foundFlights.length ? foundFlights.map((flight, i) => `<button type="button" class="search-result flight-result" data-flight="${i}" aria-pressed="${pickedFlight?.callsign === flight.callsign}">${icon('plane')}<span><strong>${esc(flight.label)}</strong><small>${esc(flightDetail(flight))}</small></span></button>`).join('')
+    : '<p class="settings-note">No plane on this route is leaving right now. Type a flight number to wait for it, or look again closer to departure.</p>');
+  document.querySelectorAll('[data-flight]').forEach(button => { button.disabled = fixed; button.onclick = () => { pickedFlight = foundFlights[Number(button.dataset.flight)]; renderRoute(); paintIcons(); }; });
+}
+// The way ahead changes as the real plane flies, so draw it again whenever Wraith has a new one.
+async function refreshFollowedPath() {
+  const { id, pathVersion } = state.route ?? {};
+  const path = `${id}:${pathVersion}`;
+  if (!pathVersion || path === drawnPath || routePlan?.id !== id) return;
+  drawnPath = path;
+  const latest = await api.getRoute().catch(() => null);
+  if (latest?.id === routePlan?.id) { setRoutePlan(latest); drawRoute(); renderRoute(); paintIcons(); }
 }
 function renderMotionSettings(busy) {
   const mode = playbackMode(), spec = MODES[mode];
@@ -667,7 +813,8 @@ function renderMotionSettings(busy) {
   $('#speed-value').textContent = speedText(Number(slider.value));
   $('#speed-label').textContent = mode === 'fly' && realisticMotion ? 'Cruise speed' : realisticMotion ? 'Top speed' : 'Speed';
   $('#realistic-note').textContent = mode === 'fly' ? 'Gate wait, taxi, takeoff, climb, descent, landing and GPS drift.' : 'Speed limits, corners, traffic lights and GPS drift.';
-  $('#route-provider').textContent = mode === 'fly' ? 'Flights are planned on this computer, from gate to gate where Wraith has an airport map. Drop a stop on a terminal to use a gate near it. Airport maps by OpenStreetMap. Nothing is sent online.' : 'Planning sends your stops to the public Valhalla service (FOSSGIS), or OSRM if it is unavailable. Roads by OpenStreetMap.';
+  const drives = (isMixed() ? tripModes(routeStops, routeMode) : [mode]).includes('drive');
+  $('#route-provider').textContent = !isMixed() && mode === 'fly' ? 'Flights are planned on this computer, from gate to gate where Wraith has an airport map. Drop a stop on a terminal to use a gate near it. Airport maps by OpenStreetMap. Planning sends nothing online.' : `Planning sends your stops to the public Valhalla service (FOSSGIS), or OSRM if it is unavailable${drives && rushHour() && state.providers?.geoapify?.active ? ', and to Geoapify with your key for typical traffic' : ''}. Park and walk asks Valhalla for roads near both stops. Roads by OpenStreetMap.`;
   $('#speed-note').textContent = !realisticMotion ? 'Moves at exactly this speed along the path.' : mode === 'fly' ? 'Each flight waits at the gate, then taxis, takes off and cruises near this ground speed before landing.' : routePlan?.provider === 'gpx' && routePlan.profile?.spans?.length ? 'Follows the speeds recorded in this track, never faster than this.' : mode === 'drive' ? 'Drives near posted limits, slower on streets with many lights, never faster than this.' : `${spec.verb} pace varies a little below this speed.`;
   const warning = guarded() ? (mode === 'fly' && !realisticMotion ? 'Flights need Realistic motion while Keep travel believable is on.' : null) : mode === 'fly' && !realisticMotion ? 'Without realistic motion there is no gate wait, takeoff or landing, so the trip may not look like a flight.' : guideWarning(mode, Number(slider.value));
   $('#speed-guide').hidden = !warning; $('#speed-guide').textContent = warning || '';
@@ -676,26 +823,63 @@ function renderMotionSettings(busy) {
   const gate = clampGateMinutes(gateMinutes, guarded());
   if (document.activeElement !== $('#gate-slider')) $('#gate-slider').value = gate;
   $('#gate-value').textContent = `${gate} min`;
-  $('#gate-slider').disabled = busy || routeLocked();
+  $('#gate-slider').disabled = busy || routeFrozen();
   if (document.activeElement !== $('#realistic-toggle')) $('#realistic-toggle').checked = realisticMotion;
-  $('#realistic-toggle').disabled = slider.disabled = busy && !routeLocked() && state.route?.status !== 'completed';
+  $('#realistic-toggle').disabled = slider.disabled = Boolean(state.schedule) || (busy && !routeLocked() && state.route?.status !== 'completed');
+  $('#traffic-settings').hidden = !(drives && realisticMotion);
+  if (document.activeElement !== $('#traffic-toggle')) $('#traffic-toggle').checked = rushHour();
+  $('#traffic-toggle').disabled = busy || Boolean(state.schedule);
 }
 // One line per flight with its runways, and a note where Wraith has no airport map.
 function runwaySummary() {
-  return (routePlan.profile?.flights ?? []).map(({ departure, arrival }, i) => {
+  const flights = (routePlan.legs ?? [routePlan]).flatMap(leg => (leg.profile?.flights ?? []).map((flight, i) => ({ ...flight, i: i + (leg.from ?? 0) })));
+  return flights.map(({ departure, arrival, i }) => {
     const runway = (end, stop) => end ? `${end.runway ? `runway ${end.runway}` : 'the runway'} at ${end.airport}` : `stop ${stop} (no airport map there, so taxiing is a straight line)`;
     return `<p>${icon('plane')} ${esc(`Takes off from ${runway(departure, i + 1)} and lands ${arrival ? 'on' : 'at'} ${runway(arrival, i + 2)}.`)}</p>`;
   }).join('');
 }
 function signalTicks() {
+  // A trip marks where its legs change instead of every light.
+  if (routePlan?.kind === 'trip') {
+    const trip = routeTiming()?.trip;
+    return routePlan.legs.flatMap((leg, i) => i && leg.provider !== 'link' ? [trip.legs[i].startSeconds / trip.seconds] : []);
+  }
   if (!routePlan?.profile?.signals || !planPath) return [];
   if (tickCache?.id !== routePlan.id) tickCache = { id: routePlan.id, ticks: routePlan.profile.signals.map(index => planPath.cumulative[index] / planPath.distanceMeters).filter(at => at > 0.002 && at < 0.998) };
   return tickCache.ticks;
 }
+// The start time controls. Returns true when there is no longer enough time to arrive.
+function renderWhen(busy, locked) {
+  const schedule = state.schedule, timing = routeTiming(), waiting = startWhen !== 'now', follows = following();
+  $('#when-settings').hidden = locked;
+  document.querySelectorAll('[data-when]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.when === startWhen));
+    button.disabled = busy || Boolean(schedule) || (button.dataset.when === 'arrive' && follows);
+  });
+  $('#when-time').hidden = !waiting;
+  $('#when-time').disabled = busy || Boolean(schedule);
+  $('#when-time').setAttribute('aria-label', startWhen === 'arrive' ? 'Arrive by' : 'Leave at');
+  if (document.activeElement !== $('#when-time')) $('#when-time').value = whenTime;
+  const leaveAt = schedule ? schedule.leaveAt : waiting ? timing?.leaveAt : Date.now();
+  const tooLate = !schedule && waiting && leaveAt != null && leaveAt < Date.now();
+  if (follows && startWhen === 'arrive' && !schedule) {
+    $('#when-note').hidden = false;
+    setHint('#when-note', 'A real plane decides when you arrive. Choose Leave at instead.', true);
+    return true;
+  }
+  const text = follows && (schedule || timing) && leaveAt != null && !tooLate ? `${waiting || schedule ? `Leaves at ${clockTime(leaveAt)}. ` : ''}The real plane decides when you arrive.`
+    : schedule ? `Leaves at ${clockTime(leaveAt)} and arrives about ${clockTime(schedule.arriveAt)}.`
+    : !timing || leaveAt == null ? (waiting && !routePlan ? 'Plan the route to see when it leaves and arrives.' : '')
+      : tooLate ? `You'd have to leave at ${clockTime(leaveAt)}, which has passed. Choose a later time.`
+        : waiting ? `Leaves at ${clockTime(leaveAt)} and arrives about ${clockTime(leaveAt + timing.trip.seconds * 1000)}.` : `Arrives about ${clockTime(leaveAt + timing.trip.seconds * 1000)} if you start now.`;
+  $('#when-note').hidden = !text;
+  setHint('#when-note', text, tooLate);
+  return tooLate || (waiting && !timing?.leaveAt);
+}
 function renderRoute() {
   const route = state.route, active = Boolean(route && state.session), locked = routeLocked(), inRoute = locationMode === 'route', inWander = locationMode === 'wander';
   const lockedMode = locked ? (route.kind === 'wander' ? 'wander' : 'route') : null;
-  const busy = pending || state.busy;
+  const busy = pending || state.busy, schedule = state.schedule, frozen = routeFrozen();
   const panel = $('.control-panel'), wasLocked = panel.classList.contains('route-active');
   panel.classList.toggle('route-active', locked);
   if (locked && !wasLocked) $('.panel-scroll').scrollTop = 0;
@@ -717,17 +901,40 @@ function renderRoute() {
     button.setAttribute('aria-pressed', String(button.dataset.locationMode === locationMode));
     button.disabled = busy || (locked && button.dataset.locationMode !== lockedMode);
   });
-  const mode = playbackMode();
+  const mode = playbackMode(), used = isMixed() ? tripModes(routeStops, routeMode) : null;
   document.querySelectorAll('[data-travel-mode]').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.travelMode === mode));
-    button.disabled = busy || locked;
+    button.disabled = busy || frozen || Boolean(used && !used.includes(button.dataset.travelMode));
   });
-  $('#add-route-stop').disabled = !selectedPlace || locked || busy || routeStops.length >= 12;
-  $('#plan-route').disabled = routeStops.length < 2 || locked || busy;
+  $('#mode-note').hidden = !used || frozen;
+  $('#mode-note').textContent = used ? 'This trip mixes ways of travelling. Pick one above to set its speed below.' : '';
+  $('#add-route-stop').disabled = !selectedPlace || frozen || busy || routeStops.length >= MAX_TRIP_STOPS;
+  $('#plan-route').disabled = routeStops.length < 2 || frozen || busy;
   $('#plan-route').hidden = Boolean(routePlan);
-  $('#clear-route').disabled = !routeStops.length || locked || busy;
-  setContent('#route-stops', routeStops.length ? routeStops.map((stop, i) => `<li draggable="${!locked && !busy}" data-stop="${i}" tabindex="${locked ? -1 : 0}" aria-label="Stop ${i + 1}: ${esc(stop.label)}. Alt plus arrow keys reorder.">${locked ? '' : `<span class="route-stop-grip" aria-hidden="true">${icon('grip-vertical')}</span>`}<span class="route-stop-number">${i + 1}</span><div><strong>${esc(stop.label)}</strong><small>${i === 0 ? 'Start' : i === routeStops.length - 1 ? 'Destination' : 'Via'}${flightStop(i) ? `, ${esc(flightStop(i))}` : ''}</small></div><button class="icon-button" data-remove-stop="${i}" aria-label="Remove stop ${i + 1}" ${locked || busy ? 'disabled' : ''}>${icon('x')}</button></li>`).join('') : '<li class="route-stops-empty">No stops yet</li>');
-  document.querySelectorAll('[data-remove-stop]').forEach(button => { button.onclick = () => { routeStops.splice(Number(button.dataset.removeStop), 1); stopsChanged(); }; });
+  $('#plan-route').textContent = pendingAction === 'plan' ? 'Planning…' : 'Plan route';
+  const estimate = routeTiming()?.trip, editable = !frozen && !busy;
+  $('#clear-route').disabled = !routeStops.length || frozen || busy;
+  // A leg's time includes the short walks at its end, and at the very start of the trip.
+  const legSeconds = index => routePlan?.kind !== 'trip' ? 0 : routePlan.legs.reduce((sum, leg, j) => leg.to === index || (index === 1 && leg.to === 0) ? sum + estimate.legs[j].seconds : sum, 0);
+  const legRow = i => {
+    const legMode = stopMode(routeStops[i], routeMode), seconds = legSeconds(i);
+    return `<li class="route-leg">${icon(modeIcons[legMode])}<select data-leg-mode="${i}" aria-label="How to travel from stop ${i} to stop ${i + 1}" ${editable ? '' : 'disabled'}>${Object.entries(MODES).map(([key, spec]) => `<option value="${key}" ${key === legMode ? 'selected' : ''}>${spec.label}</option>`).join('')}</select>${seconds ? `<small>${routeTime(seconds)}</small>` : ''}${legMode === 'drive' && !frozen && !(routeStops[i].parking && routeStops[i - 1].parking) ? `<button class="text-button" data-car-walks="${i}" title="Add walks to and from the car" ${busy || isPreview ? 'disabled' : ''}>${icon('square-parking')} Park and walk</button>` : ''}</li>`;
+  };
+  const stopNote = (stop, i) => i === 0 ? 'Start' : i === routeStops.length - 1 ? 'Destination' : isRecorded() ? 'Via' : stop.parking && !stop.stayMinutes ? 'Leave or collect the car' : frozen ? stop.stayMinutes ? `Stay ${stop.stayMinutes} min` : 'Via' : `<label>Stay <input data-stay="${i}" type="number" min="0" max="${MAX_STAY_MINUTES}" step="1" value="${stop.stayMinutes || 0}" ${busy ? 'disabled' : ''} aria-label="Minutes to stay at stop ${i + 1}" /> min</label>`;
+  setContent('#route-stops', routeStops.length ? routeStops.map((stop, i) => `${i && !isRecorded() ? legRow(i) : ''}<li draggable="${editable}" data-stop="${i}" tabindex="${frozen ? -1 : 0}" aria-label="Stop ${i + 1}: ${esc(stop.label)}. Alt plus arrow keys reorder.">${frozen ? '' : `<span class="route-stop-grip" aria-hidden="true">${icon('grip-vertical')}</span>`}<span class="route-stop-number">${i + 1}</span><div><strong title="${esc(stop.label)}">${esc(stop.label)}</strong><small>${stopNote(stop, i)}${flightStop(i) ? `${editable && i && i < routeStops.length - 1 ? ' ' : ', '}${esc(flightStop(i))}` : ''}</small></div><button class="icon-button" data-remove-stop="${i}" aria-label="Remove stop ${i + 1}" ${frozen || busy ? 'disabled' : ''}>${icon('x')}</button></li>`).join('') : '<li class="route-stops-empty">No stops yet</li>');
+  document.querySelectorAll('[data-remove-stop]').forEach(button => { button.onclick = () => removeStop(Number(button.dataset.removeStop)); });
+  document.querySelectorAll('[data-leg-mode]').forEach(select => { select.onchange = () => {
+    routeStops[Number(select.dataset.legMode)].mode = select.value;
+    stopsChanged();
+    document.querySelector(`[data-leg-mode="${select.dataset.legMode}"]`)?.focus();
+  }; });
+  document.querySelectorAll('[data-stay]').forEach(input => { input.onchange = () => {
+    const minutes = Math.min(MAX_STAY_MINUTES, Math.max(0, Math.round(Number(input.value) || 0)));
+    routeStops[Number(input.dataset.stay)].stayMinutes = minutes;
+    input.value = minutes;
+    stopsChanged();
+  }; });
+  document.querySelectorAll('[data-car-walks]').forEach(button => { button.onclick = () => addCarWalks(Number(button.dataset.carWalks)); });
   document.querySelectorAll('#route-stops li[data-stop]').forEach(item => {
     const index = Number(item.dataset.stop);
     item.ondragstart = event => { draggedStop = index; item.classList.add('dragging'); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(index)); };
@@ -736,7 +943,7 @@ function renderRoute() {
     item.ondragleave = () => item.classList.remove('drop-target');
     item.ondrop = event => { event.preventDefault(); if (draggedStop != null) moveStop(draggedStop, index); };
     item.onkeydown = event => {
-      if (!event.altKey || locked || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      if (!event.altKey || frozen || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
       event.preventDefault();
       const target = index + (event.key === 'ArrowUp' ? -1 : 1);
       moveStop(index, target);
@@ -747,30 +954,36 @@ function renderRoute() {
   if (routePlan) {
     const signals = routePlan.profile?.signals?.length;
     const flights = routePlan.waypoints.length - 1;
-    const source = routePlan.provider === 'gpx' ? 'Recorded GPX track' : routePlan.provider === 'flight' ? `${flights} flight${flights === 1 ? '' : 's'}` : `${MODES[mode].label} route via ${routePlan.provider === 'osrm' ? 'OSRM' : 'Valhalla'}`;
-    const estimate = routeEstimate();
+    const trip = routePlan.kind === 'trip', moving = trip ? routePlan.legs.filter(leg => leg.provider !== 'link').length : 0;
+    const source = trip ? `Trip with ${moving} leg${moving === 1 ? '' : 's'}` : routePlan.provider === 'gpx' ? 'Recorded GPX track' : routePlan.provider === 'flight' ? `${flights} flight${flights === 1 ? '' : 's'}` : `${MODES[mode].label} route via ${routePlan.provider === 'osrm' ? 'OSRM' : 'Valhalla'}`;
+    const timing = routeTiming(), estimate = timing?.trip;
     const gateTime = estimate?.gateSeconds ? Math.ceil(estimate.gateSeconds / 60) * 60 : 0;
     // Flights split off the gate wait, so the rest compares with an airline schedule.
-    const waits = gateTime ? `${routeTime(gateTime)} at the gate, then ${routeTime(Math.ceil(estimate.seconds / 60) * 60 - gateTime)} of taxi and flight${flights > 1 ? ', over all flights' : ''}`
+    const tripWaits = [estimate?.staySeconds && `${routeTime(estimate.staySeconds)} at stops`, gateTime && `${routeTime(gateTime)} at the gate`, estimate?.waitSeconds - estimate?.gateSeconds > 60 && `${routeTime(estimate.waitSeconds - estimate.gateSeconds)} at lights and in line`].filter(Boolean);
+    const follows = following();
+    const waits = trip ? tripWaits.length ? `Includes about ${tripWaits.join(', ')}` : '' : follows ? 'Leaves when the real plane has taken off. The time is an estimate for the flight alone.' : gateTime ? `${routeTime(gateTime)} at the gate, then ${routeTime(Math.ceil(estimate.seconds / 60) * 60 - gateTime)} of taxi and flight${flights > 1 ? ', over all flights' : ''}`
       : estimate?.waitSeconds > 0 ? `Includes about ${routeTime(estimate.waitSeconds)} waiting at lights and junctions` : '';
-    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate.seconds)}`}</span></div><p>${icon(modeIcons[mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>${waits ? `<p>${icon('clock')} ${waits}</p>` : ''}${runwaySummary()}`);
+    const traffic = timing?.delaySeconds >= 60 ? `Typical traffic adds about ${routeTime(timing.delaySeconds)}${(routePlan.legs ?? [routePlan]).some(leg => leg.profile?.heavy) ? ', more on roads Geoapify shows as busy' : ''}` : '';
+    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate.seconds - (follows && !trip ? estimate.gateSeconds : 0))}`}</span></div><p>${icon(modeIcons[trip ? 'trip' : mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>${waits ? `<p>${icon('clock')} ${waits}</p>` : ''}${trip && follows ? `<p>${icon('plane')} The flight leaves when the real plane has taken off, so the times after it are estimates.</p>` : ''}${traffic ? `<p>${icon('car')} ${traffic}</p>` : ''}${runwaySummary()}`);
   }
-  renderMotionSettings(busy);
+  renderMotionSettings(busy); renderRealFlight(busy);
+  const tooLate = renderWhen(busy, locked);
   const device = state.devices.find(d => d.id === selectedDeviceId);
   const otherSession = state.session && state.session.deviceId !== selectedDeviceId;
   const running = route?.status === 'running', paused = route?.status === 'paused';
   const waiting = paused && locked && route.autoResume;
-  $('#route-play').disabled = busy || (locked ? !running && !waiting && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : !routePlan || device?.state !== 'ready' || Boolean(otherSession));
-  $('#route-play').textContent = busy ? 'Working…' : running && locked ? 'Pause route' : waiting ? 'Stay paused' : paused && locked ? 'Resume route' : 'Start route';
+  $('#route-play').disabled = busy || (schedule ? false : locked ? !running && !waiting && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : !routePlan || (following() && !pickedFlight) || device?.state !== 'ready' || Boolean(otherSession) || tooLate);
+  $('#route-play').textContent = busy ? 'Working…' : running && locked ? 'Pause route' : waiting ? 'Stay paused' : paused && locked ? 'Resume route' : schedule ? 'Cancel scheduled start' : startWhen !== 'now' ? 'Schedule route' : 'Start route';
   const completed = route?.status === 'completed' && active;
   const routeJump = !locked && routePlan && device ? jumpWarning(routePlan.coordinates[0][1], routePlan.coordinates[0][0], flightStop(0) ? `Drive or walk to ${flightStop(0)} first` : undefined) : null;
-  const routeHint = locked ? route.message : otherSession ? 'Restore the current session before switching phones.' : completed && routePlan?.id === route.id ? route.message : !routePlan ? routeStops.length < 2 ? 'Add a start and destination, then plan the route.' : 'Plan the route to see the path and travel time.' : !device ? 'Connect a phone to start. The route is ready.' : `Start moves your phone to ${flightStop(0) ? 'the gate' : 'the first stop'}, then follows the path.`;
+  const routeHint = locked ? route.message : schedule ? 'Keep Wraith open, this computer awake and your phone connected. If the phone isn\'t ready within 2 minutes of the start, Wraith warns you and doesn\'t start late.' : otherSession ? 'Restore the current session before switching phones.' : completed && routePlan?.id === route.id ? route.message : !routePlan ? routeStops.length < 2 ? 'Add a start and destination, then plan the route.' : 'Plan the route to see the path and travel time.' : following() && !pickedFlight ? 'Find and pick the real flight to follow.' : !device ? 'Connect a phone to start. The route is ready.' : following() ? `${startWhen === 'now' ? 'Start' : 'At that time Wraith'} moves your phone to ${flightStop(0) ? 'the gate' : 'the first stop'}. ${pickedFlight.leaving && pickedFlight.goes && startWhen === 'now' ? `Then it follows ${pickedFlight.label}, which has already left.` : `At the gate it waits for ${pickedFlight.label} to take off.`}` : `${startWhen === 'now' ? 'Start' : 'At that time Wraith'} moves your phone to ${flightStop(0) ? 'the gate' : 'the first stop'}, then follows the path.`;
   $('#route-drops').textContent = $('#wander-drops').textContent = state.preferences.autoResume === false
     ? 'If your phone drops off Wi-Fi, it stays at the last point Wraith sent or returns to its real location. Press Resume once it reconnects.'
     : 'Short Wi-Fi drops are fine: the trip waits, then continues from the same point, so it arrives a little later. After 10 minutes, press Resume.';
   const showJump = routeJump && !otherSession && !(completed && routePlan?.id === route.id);
   setHint('#route-hint', showJump ? routeJump : routeHint, Boolean(showJump));
   renderSavedRoutes(busy);
+  renderUnfinished(busy);
   renderWander(busy, lockedMode);
   if (route?.point && (inRoute || inWander)) {
     const point = [route.point.latitude, route.point.longitude];
@@ -780,6 +993,17 @@ function renderRoute() {
   } else if (routeDot) { routeDot.remove(); routeDot = null; }
 }
 
+// A route that was playing when Wraith closed. It continues only when the user asks.
+function renderUnfinished(busy) {
+  const unfinished = state.unfinished, device = state.devices.find(item => item.id === selectedDeviceId);
+  $('#unfinished').hidden = !unfinished || routeFrozen();
+  if (!unfinished) return;
+  const stopped = new Date(unfinished.stoppedAt);
+  $('#unfinished-title').textContent = `Continue ${unfinished.name}?`;
+  $('#unfinished-note').textContent = `Wraith closed ${Math.floor(unfinished.progress * 100)}% of the way through${Number.isFinite(stopped.getTime()) ? `, ${stopped.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''}. Continue puts your phone back where it stopped and carries on from there.${device ? '' : ' Connect your phone first.'}`;
+  $('#unfinished-continue').disabled = busy || device?.state !== 'ready';
+  $('#unfinished-discard').disabled = busy;
+}
 function renderWander(busy, lockedMode) {
   const route = state.route, wandering = lockedMode === 'wander';
   const center = wandering ? route.center : selectedPlace;
@@ -799,9 +1023,9 @@ function renderWander(busy, lockedMode) {
   const device = state.devices.find(d => d.id === selectedDeviceId);
   const otherSession = state.session && state.session.deviceId !== selectedDeviceId;
   const running = route?.status === 'running', paused = route?.status === 'paused';
-  $('#wander-start').disabled = busy || (wandering ? !running && !route.autoResume && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : Boolean(lockedMode) || !selectedPlace || device?.state !== 'ready' || Boolean(otherSession));
+  $('#wander-start').disabled = busy || (wandering ? !running && !route.autoResume && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : Boolean(lockedMode || state.schedule) || !selectedPlace || device?.state !== 'ready' || Boolean(otherSession));
   $('#wander-start').textContent = busy ? 'Working…' : wandering && running ? 'Pause wandering' : wandering && route.autoResume ? 'Stay paused' : wandering && paused ? 'Resume wandering' : 'Start wandering';
-  $('#wander-hint').textContent = wandering ? route.message : otherSession ? 'Restore the current session before switching phones.' : !selectedPlace ? 'Choose a centre on the map.' : !device ? 'Connect a phone to start.' : jumpWarning(selectedPlace.latitude, selectedPlace.longitude) || 'Start moves your phone to the centre, then begins walking.';
+  $('#wander-hint').textContent = wandering ? route.message : state.schedule ? 'A route is scheduled. Cancel its start before wandering.' : otherSession ? 'Restore the current session before switching phones.' : !selectedPlace ? 'Choose a centre on the map.' : !device ? 'Connect a phone to start.' : jumpWarning(selectedPlace.latitude, selectedPlace.longitude) || 'Start moves your phone to the centre, then begins walking.';
   $('#wander-hint').classList.toggle('guide-warning', $('#wander-hint').textContent.startsWith('This jumps'));
 }
 function renderDock() {
@@ -823,11 +1047,12 @@ function renderDock() {
   $('#dock-play').setAttribute('aria-label', running ? `Pause ${trip}` : route?.autoResume ? 'Stay paused' : `Resume ${trip}`);
   setContent('#dock-play', icon(running || route?.autoResume ? 'pause' : 'play'));
   // Travelling from where the phone is now avoids a jump; offer it whenever a place is held.
-  $('#route-from-here').hidden = !(session.status === 'active' && !routeLocked());
+  $('#route-from-here').hidden = !(session.status === 'active' && !routeFrozen());
   $('#route-from-here').disabled = busy;
   const pausedLabel = route?.autoResume ? 'Paused, continues by itself' : 'Paused';
   if (telemetry) {
-    const progress = route.distanceMeters ? Math.min(1, (route.traveledMeters || 0) / route.distanceMeters) : 0;
+    // A flight is nearly all of a trip's distance, so a trip's bar follows time instead.
+    const progress = route.kind === 'trip' ? route.progress ?? 0 : route.distanceMeters ? Math.min(1, (route.traveledMeters || 0) / route.distanceMeters) : 0;
     const realistic = route.realistic;
     const mph = route.status !== 'running' ? 0 : realistic ? route.speedMph || 0 : route.topSpeedMph ?? 45;
     $('#speed-now').textContent = mph < 10 ? mph.toFixed(0) : Math.round(mph);
@@ -851,10 +1076,12 @@ function renderDock() {
       const stops = shown ? routeStops : [];
       $('#timeline-start').textContent = stops[0]?.label || 'Start';
       $('#timeline-end').textContent = stops.at(-1)?.label || 'Destination';
-      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? pausedLabel : route.status === 'starting' ? 'Starting…' : route.mode === 'fly' ? `${FLIGHT_PHASES[route.flightPhase] || 'Flying'}${route.waiting && route.waitSeconds > 0 ? `, ${routeTime(route.waitSeconds)} left` : ''}` : route.waiting ? 'Waiting at a junction' : MODES[route.mode]?.verb || 'Moving';
+      // A flight that follows a real plane can't know when it leaves.
+      const atGate = route.following && (route.remainingSeconds == null || route.flightPhase === 'boarding');
+      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? pausedLabel : route.status === 'starting' ? 'Starting…' : route.staying ? `Staying at ${stops[route.toStop]?.label || 'a stop'}, ${routeTime(route.waitSeconds || 0)} left` : route.following && route.waiting ? `Waiting for ${route.following}` : route.mode === 'fly' ? `${FLIGHT_PHASES[route.flightPhase] || 'Flying'}${route.waiting && route.waitSeconds > 0 ? `, ${routeTime(route.waitSeconds)} left` : ''}` : route.waiting ? 'Waiting at a junction' : `${MODES[route.mode]?.verb || 'Moving'}${route.kind === 'trip' && !route.link && stops[route.toStop] ? ` to ${stops[route.toStop].label}` : ''}`;
       setContent('#timeline-ticks', (shown ? signalTicks() : []).map(at => `<i class="timeline-tick${at <= progress ? ' passed' : ''}" style="left:${(at * 100).toFixed(2)}%"></i>`).join(''));
-      $('#eta-time').textContent = route.status === 'completed' ? 'Arrived' : `${routeTime(route.remainingSeconds || 0)}`;
-      $('#eta-distance').textContent = route.status === 'completed' ? miles(route.distanceMeters) : `${miles(Math.max(0, route.distanceMeters - (route.traveledMeters || 0)))} left`;
+      $('#eta-time').textContent = route.status === 'completed' ? 'Arrived' : atGate ? 'At the gate' : `${routeTime(route.remainingSeconds || 0)}`;
+      $('#eta-distance').textContent = route.status === 'completed' ? miles(route.distanceMeters) : `${miles(Math.max(0, route.distanceMeters - (route.traveledMeters || 0)))} left${route.status === 'running' && !atGate ? `, arrives ${clockTime(Date.now() + (route.remainingSeconds || 0) * 1000)}` : ''}`;
     }
   }
   if (wasHidden && locationMode === 'route' && routeLine) requestAnimationFrame(fitRoute);
@@ -894,7 +1121,7 @@ function renderSession() {
   const recoveryText = recovering ? `<span class="session-recovery">${session.autoReconnect ? 'Wraith will retry this phone automatically. Restore cancels retry.' : 'Reconnect this phone, then retry or restore.'}</span>` : '';
   const healthText = state.health?.status === 'unsteady' ? `<span class="session-recovery">${esc(healthSummary(state.health))}</span>` : '';
   const statusIcon = session.status === 'reconnecting' ? 'refresh-cw' : recovering ? 'help-circle' : 'map-pin';
-  const title = state.route?.kind === 'wander' && session.status === 'active' ? (state.route.status === 'paused' ? 'Wandering paused' : 'Wandering') : state.route && session.status === 'active' ? ({ running: 'Following route', paused: 'Route paused', completed: 'Arrived', starting: 'Starting route…' }[state.route.status]) : labels[session.status] || 'Session needs attention';
+  const title = state.route?.kind === 'wander' && session.status === 'active' ? (state.route.status === 'paused' ? 'Wandering paused' : 'Wandering') : state.route && session.status === 'active' ? ({ running: state.route.kind === 'trip' ? 'Following trip' : 'Following route', paused: 'Route paused', completed: 'Arrived', starting: 'Starting route…' }[state.route.status]) : labels[session.status] || 'Session needs attention';
   setContent('#session-status', `<span class="session-status-icon">${icon(statusIcon, session.status === 'reconnecting' ? 'spin' : '')}</span><div><strong>${title}</strong><span>${esc(state.route?.message || session.message || session.label || 'Keep your phone connected.')}</span>${recoveryText}${healthText}${refreshText}</div>${session.status === 'active' ? '<span class="live-tag"><span></span>Live</span>' : ''}`);
 }
 
@@ -913,6 +1140,7 @@ function renderRuntime() {
   $('#tailscale-note').innerHTML = tailscalePhone === 'ios' ? 'The iPhone must be on Wi-Fi to connect; it can\'t start on cellular. For Nord, turn on Meshnet on both devices. This computer doesn\'t need the VPN connected. Turn off <strong>Post-quantum encryption</strong>, <strong>Stay invisible on LAN</strong> and <strong>VPN bypass prevention</strong> in the iPhone\'s NordVPN app.' : 'Not tested on a real Android phone yet, over Tailscale or Meshnet. Switching turns on network debugging on port 5555; restart the phone to turn it off.';
   setContent('#tailscale-status', tailscale ? `Saved for ${esc(tailscale.name)}. To set it up, or if the phone stops answering, connect it by USB and choose <strong>Switch to Wi-Fi</strong>.` : 'Copy the phone’s own address from the Tailscale or NordVPN app, then connect the phone by USB and save it here.');
   $('#tailscale-save').disabled = $('#tailscale-clear').disabled = pending || state.busy;
+  $('#tailscale-check').hidden = !tailscale || isPreview;
   $('#tailscale-clear').hidden = !tailscale;
   const drift = state.preferences.drift || 'subtle';
   document.querySelectorAll('[data-drift-choice]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.driftChoice === drift)));
@@ -994,10 +1222,30 @@ function handoffPhone() {
   return state.session ? state.session.status === 'active' ? device : null : connection === 'usb' ? device : null;
 }
 let connectionError = '';
+let setupCheck = { running: false, checks: null, error: '' };
+function renderSetupCheck() {
+  const { running, checks, error } = setupCheck, problems = checks?.filter(check => check.ok === false).length;
+  $('#setup-check-list').hidden = !checks;
+  setContent('#setup-check-list', (checks || []).map(({ ok, title, text }) => `<li class="${ok ? 'good' : ok === false ? 'bad' : ''}">${icon(ok ? 'check' : ok === false ? 'x' : 'help-circle')}<span><strong>${esc(title)}</strong>${esc(text)}</span></li>`).join(''));
+  $('#setup-check-status').textContent = running ? 'Checking… Keep your phone unlocked.' : error ? error
+    : !checks ? '' : problems ? `${problems === 1 ? 'Fix the item' : `Fix the ${problems} items`} marked with a cross, then check again.`
+      : state.session?.connection === 'wifi' && state.session.status === 'active' ? '' : handoffPhone()?.connection === 'usb' ? 'Wraith found nothing wrong. Choose Switch to Wi-Fi above to try it.' : 'Wraith found nothing wrong.';
+  $('#setup-check-run').textContent = checks || error ? 'Check again' : 'Check my setup';
+  $('#setup-check-run').disabled = running || pending || Boolean(state.busy) || isPreview;
+}
+async function runSetupCheck(platform = setupPlatform || 'ios') {
+  if (setupCheck.running) return;
+  setupCheck = { running: true, checks: null, error: '' }; renderSetupCheck();
+  const device = state.devices.find(item => item.id === selectedDeviceId);
+  try { setupCheck = { running: false, checks: await api.checkWifiSetup({ platform, deviceId: device?.platform === platform ? device.id : null }), error: '' }; }
+  catch (error) { setupCheck = { running: false, checks: null, error: error.message }; }
+  renderSetupCheck(); paintIcons();
+}
 function renderConnections() {
   const checks = leaveChecks(state, Date.now());
   $('#leave-checks').hidden = !checks.length;
   setContent('#leave-list', checks.map(({ ok, text }) => `<li class="${ok ? 'good' : ok === false ? 'bad' : ''}">${icon(ok ? 'check' : ok === false ? 'x' : 'help-circle')}<span>${esc(text)}</span></li>`).join(''));
+  renderSetupCheck();
   const mode = state.preferences.connection || 'usb';
   const busy = pending || state.busy, phone = handoffPhone();
   document.querySelectorAll('[data-connection]').forEach(button => {
@@ -1093,7 +1341,7 @@ map.on('click', (event) => {
   // In Route mode a click adds the next stop; elsewhere it moves the preview pin.
   if (locationMode === 'route') {
     // While a route owns the phone, the map is for watching; clicks change nothing.
-    if (!routeLocked()) addRouteStop({ latitude: point.lat, longitude: point.lng, label: 'Dropped pin' });
+    if (!routeFrozen()) addRouteStop({ latitude: point.lat, longitude: point.lng, label: 'Dropped pin' });
     return;
   }
   if (locationMode === 'wander' && routeLocked()) return;
@@ -1132,8 +1380,10 @@ document.querySelectorAll('[data-location-mode]').forEach(button => { button.onc
 const savePreferences = preferences => api.updatePreferences(preferences).then(acceptState).catch(error => notify(error.message, true));
 document.querySelectorAll('[data-travel-mode]').forEach(button => { button.onclick = () => {
   const mode = button.dataset.travelMode;
-  if (mode === playbackMode() || routeLocked()) return;
+  if (mode === playbackMode() || routeFrozen()) return;
+  if (isMixed()) { settingsMode = mode; renderRoute(); paintIcons(); return; }
   routeMode = mode;
+  for (const stop of routeStops) delete stop.mode;
   // A routed plan follows one network (roads, bike lanes or footpaths), so it needs planning again.
   if (routePlan && routePlan.provider !== 'gpx') { setRoutePlan(null); drawRoute(); }
   estimateCache = null; render();
@@ -1163,11 +1413,36 @@ $('#realistic-toggle').onchange = () => {
 $('#add-route-stop').onclick = () => { if (selectedPlace) addRouteStop(selectedPlace); };
 $('#clear-route').onclick = () => { routeStops = []; stopsChanged(); };
 $('#plan-route').onclick = async () => {
-  const planned = await runOperation(() => api.planRoute({ waypoints: routeStops, mode: routeMode }));
+  const planned = await runOperation(() => api.planRoute({ waypoints: routeStops, mode: routeMode }), null, 'plan');
   if (planned) { setRoutePlan(planned); drawRoute(); fitRoute(); renderRoute(); paintIcons(); }
 };
+const routeStart = () => ({ deviceId: selectedDeviceId, routeId: routePlan?.id, mode: playbackMode(), realistic: realisticMotion, topSpeedMph: shownSpeed(playbackMode(), routeSpeeds[playbackMode()]), gateMinutes, ...(routePlan?.kind === 'trip' ? { speeds: tripSpeeds() } : {}), ...(following() && pickedFlight ? { follow: { callsign: pickedFlight.callsign, underway: Boolean(pickedFlight.leaving && pickedFlight.goes) } } : {}) });
 const playRoute = () => runOperation(() => (state.route?.status === 'running' || state.route?.autoResume) && routeLocked() ? api.pauseRoute() : state.route?.status === 'paused' && routeLocked() ? api.resumeRoute()
-  : api.startRoute({ deviceId: selectedDeviceId, routeId: routePlan?.id, mode: playbackMode(), realistic: realisticMotion, topSpeedMph: shownSpeed(playbackMode(), routeSpeeds[playbackMode()]), gateMinutes }));
+  : state.schedule ? api.cancelSchedule()
+    : startWhen !== 'now' ? api.scheduleRoute({ ...routeStart(), [startWhen === 'arrive' ? 'arriveAt' : 'leaveAt']: chosenTime() })
+      : api.startRoute(routeStart()));
+document.querySelectorAll('[data-when]').forEach(button => { button.onclick = () => {
+  startWhen = button.dataset.when;
+  if (startWhen !== 'now' && !whenTime) {
+    // Suggest a time that leaves half an hour to get ready.
+    const trip = startWhen === 'arrive' ? (routeTiming()?.trip.seconds || 0) * 1000 : 0;
+    const at = new Date(Math.ceil((Date.now() + trip) / FIVE_MINUTES) * FIVE_MINUTES + 6 * FIVE_MINUTES);
+    whenTime = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  }
+  renderRoute(); paintIcons();
+}; });
+$('#when-time').oninput = () => { whenTime = $('#when-time').value; renderRoute(); paintIcons(); };
+$('#traffic-toggle').onchange = () => savePreferences({ rushHour: $('#traffic-toggle').checked });
+$('#follow-toggle').onchange = () => { followFlight = $('#follow-toggle').checked; renderRoute(); paintIcons(); };
+$('#follow-number').oninput = () => { foundFlights = null; pickedFlight = null; renderRoute(); paintIcons(); };
+$('#follow-form').onsubmit = async event => {
+  event.preventDefault();
+  const found = await runOperation(() => api.findFlights($('#follow-number').value));
+  if (!found) return;
+  foundFlights = found; pickedFlight = found.length === 1 ? found[0] : null;
+  renderRoute(); paintIcons();
+};
+$('#follow-stop').onclick = () => runOperation(() => api.updateRouteOptions({ follow: null }));
 let gateTimer;
 $('#gate-slider').oninput = () => {
   gateMinutes = clampGateMinutes(Number($('#gate-slider').value));
@@ -1177,6 +1452,12 @@ $('#gate-slider').oninput = () => {
   estimateCache = null; renderRoute(); paintIcons();
 };
 $('#route-play').onclick = playRoute;
+$('#unfinished-continue').onclick = async () => {
+  const result = await runOperation(() => api.continueUnfinished({ deviceId: selectedDeviceId }));
+  const route = result && await api.getRoute();
+  if (route) showLoadedRoute(route);
+};
+$('#unfinished-discard').onclick = () => runOperation(() => api.discardUnfinished());
 $('#wander-start').onclick = () => {
   const route = state.route;
   if (route?.kind === 'wander' && routeLocked()) { playRoute(); return; }
@@ -1200,7 +1481,7 @@ $('#wander-speed').oninput = () => {
 $('#dock-play').onclick = playRoute;
 $('#route-from-here').onclick = () => {
   const session = state.session;
-  if (!session || routeLocked()) return;
+  if (!session || routeFrozen()) return;
   locationMode = 'route';
   routeStops = [{ latitude: session.latitude, longitude: session.longitude, label: 'Current location' }];
   stopsChanged(); render();
@@ -1210,7 +1491,7 @@ function openRouteName(route = null) {
   routeBeingNamed = route;
   $('#route-name-title').textContent = route ? 'Rename route' : 'Save this route';
   $('#route-name-submit').textContent = route ? 'Rename route' : 'Save route';
-  $('#route-name').value = route?.name || routePlan?.name || `Route to ${routePlan?.waypoints?.at(-1)?.label || 'destination'}`;
+  $('#route-name').value = route?.name || routePlan?.name || `${routePlan?.kind === 'trip' ? 'Trip' : 'Route'} to ${routePlan?.waypoints?.at(-1)?.label || 'destination'}`;
   $('#route-name-dialog').showModal();
   $('#route-name').select();
 }
@@ -1243,7 +1524,7 @@ const saveTailscale = async (address, message) => {
   const result = await runOperation(() => api.setTailscaleAddress({ platform, address }), message);
   if (result && $('#tailscale-phone').value === platform) $('#tailscale-address').value = savedTailscale()?.host || '';
 };
-$('#tailscale-form').onsubmit = event => { event.preventDefault(); const address = $('#tailscale-address').value.trim(); if (address) saveTailscale(address, 'Address saved. With USB connected, choose Switch to Wi-Fi to finish.'); else $('#tailscale-address').focus(); };
+$('#tailscale-form').onsubmit = event => { event.preventDefault(); const address = $('#tailscale-address').value.trim(); if (address) saveTailscale(address, 'Address saved. Choose Check my setup, or connect USB and choose Switch to Wi-Fi to finish.'); else $('#tailscale-address').focus(); };
 $('#tailscale-phone').onchange = () => { $('#tailscale-address').value = savedTailscale()?.host || ''; renderRuntime(); };
 $('#tailscale-clear').onclick = () => saveTailscale(null, 'Phone address cleared.');
 $('#provider-form').onsubmit = (event) => { event.preventDefault(); const url = $('#provider-url').value.trim(); try { if (new URL(url).protocol !== 'https:') throw new Error(); } catch { notify('Use a valid HTTPS URL for your search provider.', true); return; } runOperation(() => api.updatePreferences({ geocoderUrl: url }), 'Search endpoint saved.'); };
@@ -1281,10 +1562,24 @@ function openConnections() {
   $('#wifi-phone').value = setupPlatform || 'ios';
   $('#wifi-manual').open = !handoffPhone();
   if (!pending) connectionError = '';
+  if (!setupCheck.running) setupCheck = { running: false, checks: null, error: '' };
   renderConnections();
   $('#wifi-dialog').showModal();
 }
 $('#connection-options').onclick = openConnections;
+$('#setup-check-run').onclick = () => runSetupCheck($('#wifi-phone').value);
+$('#setup-check-address').onclick = () => {
+  const platform = $('#wifi-phone').value;
+  $('#wifi-dialog').close(); $('#settings-button').click();
+  $('#tailscale-phone').value = platform; $('#tailscale-phone').onchange();
+  $('#tailscale-form').scrollIntoView({ block: 'start' }); $('#tailscale-address').focus({ preventScroll: true });
+};
+$('#tailscale-check').onclick = () => {
+  const platform = $('#tailscale-phone').value;
+  $('#settings-dialog').close(); openConnections();
+  $('#wifi-phone').value = platform; renderConnections();
+  $('#setup-check').scrollIntoView({ block: 'start' }); runSetupCheck(platform);
+};
 $('#wifi-prompt-switch').onclick = $('#switch-to-wifi').onclick = switchConnection;
 $('#wifi-prompt-dismiss').onclick = () => {
   const phone = handoffPhone();
@@ -1352,6 +1647,6 @@ api.getState().then(async next => {
   acceptState(next);
   if (api.getRoute) {
     const planned = await api.getRoute();
-    if (planned) { setRoutePlan(planned); routeStops = planned.waypoints; if (MODES[planned.mode] && planned.provider !== 'gpx') routeMode = planned.mode; drawRoute(); render(); }
+    if (planned) { setRoutePlan(planned); routeStops = planned.stops ?? planned.waypoints; if (MODES[planned.mode] && planned.provider !== 'gpx') routeMode = planned.mode; drawRoute(); render(); }
   }
 }).catch((error) => notify(`Wraith could not initialize: ${error.message}`, true));

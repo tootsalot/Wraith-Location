@@ -10,16 +10,31 @@ Android phone's location from a computer, over USB or Wi-Fi.
 
 - One phone session at a time: hold a place, follow a route, or wander on foot inside a
   circle around a point.
-- Routes run through up to 12 ordered stops as a drive, bike ride, walk or flight, sending a
+- Routes run through up to 24 ordered stops as a drive, bike ride, walk or flight, sending a
   position every second. Flights follow great-circle legs planned offline, gate to gate along real
   taxiways and runways where the bundled airport map (`backend/airports.mjs`) has them, with a gate wait,
   taxi, takeoff line, climb, cruise, descent, landing, a wait for a gate and taxi-in for each leg.
+- A route whose legs travel in different ways, or that stays at a stop, is a trip
+  (`backend/trips.mjs`): ordinary legs played one after another, joined by short straight walks
+  between a pin or gate and the nearest road, up to 1 km. Every leg starts where the last ended.
+- A route that was playing when Wraith closed is offered again at the next start. It never
+  continues by itself.
+- A Fly route between two mapped airports can follow a real plane from adsb.lol: the phone
+  waits at the gate until it takes off, then flies its path a few minutes behind it
+  (`backend/flights.mjs`).
 - Travel guardrails (on by default) keep each mode's speed in a believable range, keep
   flights realistic with at least a 30 minute gate wait, and refuse jumps over 1 km from
   the held location. Turning them off turns the limits into warnings.
 - Realistic motion is the default: near posted limits, slower between close lights, corner
   slowing, occasional traffic-light stops, pace drift and GPS-like position noise. It can
   be turned off for exact constant speed.
+- Typical traffic (on by default, drives only) slows roads by hour and weekday from
+  `backend/traffic.mjs`, scaled by how built up Valhalla says each road is. With a Geoapify key,
+  `backend/congestion.mjs` shifts more of that delay onto roads that usually get busy. It is an
+  average by the computer's clock, never live traffic.
+- A route can start now, leave at a time or arrive by one, within 24 hours. A schedule lives in
+  memory only, keeps the computer awake, freezes route editing and gives up with a warning when
+  the phone isn't ready within 2 minutes. It never starts late by itself.
 - After arrival the phone holds the destination and route editing unlocks without
   restoring real GPS.
 - USB and Wi-Fi switch in either direction without a restore. For Wi-Fi that keeps devices apart, a

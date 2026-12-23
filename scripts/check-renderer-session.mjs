@@ -139,7 +139,7 @@ try {
     await page.getByRole('button', { name: 'Select these coordinates', exact: true }).click();
     await page.locator('#add-route-stop').click();
   }
-  assert.equal(await page.locator('#route-stops li').count(), 2);
+  assert.equal(await page.locator('#route-stops li[data-stop]').count(), 2);
   await page.locator('#plan-route').click();
   await page.waitForFunction(() => !document.querySelector('#route-play').disabled);
   assert.equal((await page.evaluate(() => window.wraithFixture.getCalls())).filter(c => c.method === 'applyLocation').length, 1, 'Planning a route cannot send a location.');
@@ -178,6 +178,20 @@ try {
   await page.locator('#wifi-prompt-dismiss').click();
   await page.evaluate(() => window.wraithFixture.setState({network: {wifi: true}}));
   assert.equal(await page.locator('#wifi-prompt').isVisible(), false, 'Dismissed prompts stay dismissed across heartbeats.');
+  // The setup check shows each result once, and a heartbeat must not wipe it.
+  await openConnections();
+  await page.locator('#setup-check-run').click();
+  await page.waitForFunction(() => document.querySelectorAll('#setup-check-list li').length === 3);
+  await page.evaluate(() => window.wraithFixture.setState({warning: null}));
+  assert.equal(await page.locator('#setup-check-list li.bad').count(), 1);
+  assert.match(await page.locator('#setup-check-status').textContent(), /Fix the item marked/);
+  await page.locator('#setup-check').scrollIntoViewIfNeeded();
+  await page.screenshot({path: path.join(artifacts, 'wraith-setup-check.png')});
+  await page.locator('#setup-check-address').click();
+  assert.equal(await page.locator('#settings-dialog').evaluate(dialog => dialog.open), true);
+  assert.equal(await page.locator('#tailscale-address').evaluate(input => input === document.activeElement), true);
+  await page.getByRole('button', {name: 'Close settings', exact: true}).click();
+  assert.deepEqual((await page.evaluate(() => window.wraithFixture.getCalls())).filter(c => c.method === 'checkWifiSetup'), [{method: 'checkWifiSetup', platform: 'ios', deviceId: phone.id}]);
   // A failed switch must say why, above the open dialog and inside it, until the next try.
   await openConnections();
   await page.evaluate(() => window.wraithFixture.failNextSwitch('Fixture: the phone did not answer.'));

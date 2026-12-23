@@ -3,9 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { place, text, geocoderUrl, WANDER_RADIUS_METERS } from './validation.mjs';
 import { isTailscaleAddress, tailscaleAddress } from './network.mjs';
 import { wifiEndpoint } from './android.mjs';
-import { Router, measurePath, pointAlong, normalizeRoute } from './routing.mjs';
-import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS, MIN_FLIGHT_METERS } from './motion.mjs';
+import { gatherWifiFacts, wifiChecks } from './wifi-check.mjs';
+import { FollowedFlight, flightCallsign } from './flights.mjs';
+import { Router, measurePath, pointAlong, normalizeRoute, replaceFlight } from './routing.mjs';
+import { Motion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS, MIN_FLIGHT_METERS } from './motion.mjs';
+import { createRouteMotion, currentPoint, restorePosition, savePosition, singleFlight } from './trips.mjs';
 import { ConnectionHealth, healthSummary } from './health.mjs';
+import { departureFor } from './schedule.mjs';
 import { parseGpx, toGpx } from './gpx.mjs';
 import { MPS_PER_MPH, offsetPoint, distanceBetween, headingAlong } from './geo.mjs';
 
@@ -25,13 +29,21 @@ const AUTO_RESUME_ANSWERS = 3;
 const BRIEF_GAP_MS = 30_000;
 const PAUSE_ALERT_MS = 30_000;
 const UNSTEADY_ALERT_GAP_MS = 10 * 60_000;
+// A scheduled route waits this long for the phone, and never starts later than that by itself.
+const SCHEDULE_LATE_MS = 2 * 60_000, SCHEDULE_AHEAD_MS = 24 * 60 * 60_000;
+const SCHEDULE_CHECK_MS = 30_000, SCHEDULE_RETRY_MS = 2000;
+const clockTime = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+// How often a playing route notes where it is, so it can be continued after Wraith closes.
+const POSITION_SAVE_MS = 15_000;
+// Before this, a plane with the same number is probably an earlier day's flight.
+const WATCH_AHEAD_SECONDS = 2 * 3600;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class Controller extends EventEmitter {
-  constructor({ adapters, store, library = null, now = Date.now, router = new Router(), clock = () => performance.now(), network = async () => ({wifi: false}), random = Math.random }) {
-    super(); this.adapters = adapters; this.store = store; this.library = library; this.random = random;
+  constructor({ adapters, store, library = null, unfinished = null, now = Date.now, router = new Router(), flights = null, clock = () => performance.now(), network = async () => ({wifi: false}), random = Math.random }) {
+    super(); this.adapters = adapters; this.store = store; this.library = library; this.unfinished = unfinished; this.random = random;
     // `loaded` tells the interface that preferences are real, not constructor defaults.
-    this.state = { loaded: false, devices: [], runtime: {}, session: null, savedPlaces: [], recentPlaces: [], savedRoutes: [], preferences: {}, providers: null, busy: false, warning: null };
+    this.state = { loaded: false, devices: [], runtime: {}, session: null, savedPlaces: [], recentPlaces: [], savedRoutes: [], unfinished: null, preferences: {}, providers: null, busy: false, warning: null };
     this.scanning = null;
     this.successor = null; // The adapter taking over during a connection switch.
     this.now = now; this.network = network; this.networkCheckedAt = -Infinity;
@@ -44,10 +56,12 @@ export class Controller extends EventEmitter {
     this.state.health = null; this.state.onBattery = false;
     this.recoveryPromise = null;
     this.deviceMisses = new Map();
-    this.router = router; this.clock = clock;
+    this.router = router; this.flights = flights; this.clock = clock;
     this.plannedRoute = null; this.routePath = null; this.motion = null;
     this.drift = null; this.driftTimer = null; this.driftStepAt = 0; this.wander = null;
+    this.interrupted = null; this.positionSavedAt = -Infinity;
     this.state.route = null; this.routeTimer = null; this.routeUpdate = null;
+    this.state.schedule = null; this.scheduled = null; this.scheduleTimer = null;
   }
   // Read settings before the window opens; device discovery follows in init().
   async load() {
@@ -69,6 +83,11 @@ export class Controller extends EventEmitter {
     if (this.library) {
       this.state.savedRoutes = await this.library.load();
       if (this.library.warning) this.state.warning ||= this.library.warning;
+    }
+    this.interrupted = await this.unfinished?.load() ?? null;
+    if (this.interrupted) {
+      const { route, position } = this.interrupted;
+      this.state.unfinished = { name: route.name || `${route.kind === 'trip' ? 'Trip' : 'Route'} to ${route.waypoints.at(-1).label}`, kind: route.kind === 'trip' ? 'trip' : 'route', mode: route.mode, stoppedAt: position.at, progress: Math.min(1, Math.max(0, position.progress || 0)) };
     }
     this.state.loaded = true;
     this.notify();
@@ -157,7 +176,7 @@ export class Controller extends EventEmitter {
       this.alert('autoPaused', `${this.tripName()} paused`, 'Your phone is answering slowly. It continues once the connection is steady.');
     }
   }
-  tripName() { return this.state.route?.kind === 'wander' ? 'Wandering' : 'Route'; }
+  tripName() { return { wander: 'Wandering', trip: 'Trip' }[this.state.route?.kind] ?? 'Route'; }
   continueRoute({ fromStandstill = false } = {}) {
     const route = this.state.route;
     route.status = 'running'; route.autoResume = false; route.message = this.routeRunningMessage();
@@ -347,6 +366,17 @@ export class Controller extends EventEmitter {
       try { await this.persist(); } catch (error) { this.useTailscale(previous, platform); throw error; }
     });
   }
+  // Read-only, so it runs beside a live location instead of blocking it.
+  async checkWifiSetup({ platform, deviceId } = {}) {
+    if (this.state.busy) throw new Error('Wait for the current device operation to finish.');
+    const { devices, session, preferences, network } = this.state;
+    const phone = devices.find(device => device.id === (session?.deviceId || deviceId)) || devices.find(device => device.platform === platform) || null;
+    // The iPhone helper takes one request at a time, so a search would hold up route steps.
+    if (this.state.route?.status === 'running' && session?.connection !== 'wifi') throw new Error('Pause the route first, then check your setup.');
+    const chosen = session?.platform || phone?.platform || platform;
+    if (!Object.hasOwn(TAILSCALE_PREFERENCE, chosen)) throw new Error('Choose iPhone or Android.');
+    return wifiChecks(await gatherWifiFacts({ platform: chosen, phone, session, saved: preferences[TAILSCALE_PREFERENCE[chosen]], adapter: this.adapters[chosen], network }));
+  }
   switchToWifi(id) { return this.switchConnection(id, 'wifi'); }
   // iOS returns to the real location when the connection sending a simulated one closes. So the
   // new connection takes over the location first, and only then does the old one close.
@@ -443,6 +473,7 @@ export class Controller extends EventEmitter {
   async applyLocation(input, route = null, options = null) {
     const point = place(input);
     this.assertNoJump(input?.deviceId, point);
+    if (!route) this.assertNearScheduledStart(point);
     return this.exclusive(async () => {
       const device = this.device(input.deviceId);
       const previous = this.state.session;
@@ -459,8 +490,12 @@ export class Controller extends EventEmitter {
       // Journal before device mutation, so a crash cannot discard an unresolved session.
       try { await this.persist(); }
       catch (error) { this.state.session = previous; throw error; }
+      const previousRoute = this.state.route;
       this.state.route = route ? { id: route.id, deviceId: device.id, status: 'starting', mode: options.mode, realistic: options.realistic, topSpeedMph: options.topSpeedMph, speedMph: 0, limitMph: null, limitPosted: false, waiting: false, distanceMeters: route.distanceMeters, traveledMeters: 0, remainingSeconds: options.remainingSeconds, ...(options.gateMinutes ? { gateMinutes: options.gateMinutes } : {}), point, message: 'Sending the route start to your phone…', ...(options.extra || {}) } : null;
-      if (!route) { this.motion = null; this.wander = null; }
+      if (!route) {
+        if (previousRoute && previousRoute.kind !== 'wander') this.forgetUnfinished();
+        this.motion = null; this.wander = null;
+      }
       this.notify();
       this.resumeSessionId = wasLive ? current.id : null;
       this.retryAt = 0; this.retryAttempts = 0;
@@ -484,11 +519,13 @@ export class Controller extends EventEmitter {
       }
     });
   }
-  async stopLocation() {
+  // `keepRoute` is for closing Wraith, which should offer to continue the route next time.
+  async stopLocation({ keepRoute = false } = {}) {
     // Cancel automatic recovery even when the cable is absent. A failed clear
     // must never cause the next device scan to resume something the user stopped.
     const recovering = this.recoveryPromise;
     if (this.state.busy && !recovering) throw new Error('Wait for the current device operation to finish.');
+    this.clearSchedule();
     this.holdRoute();
     this.stopDrift();
     this.resumeSessionId = null;
@@ -509,7 +546,9 @@ export class Controller extends EventEmitter {
       try {
         if (recovering) await this.adapters[device.platform].reset?.(device);
         await this.adapters[device.platform].clear(device);
-        this.state.session = null; await this.persist(); this.state.route = null; this.wander = null; this.reviewHealth(); return this.snapshot();
+        this.state.session = null; await this.persist();
+        if (!keepRoute && this.state.route && this.state.route.kind !== 'wander') this.forgetUnfinished();
+        this.state.route = null; this.wander = null; this.reviewHealth(); return this.snapshot();
       } catch (error) {
         this.state.session = session;
         session.status = 'unknown'; session.message = `Restoration could not be confirmed: ${error.message}`;
@@ -615,8 +654,10 @@ export class Controller extends EventEmitter {
   // destination, so planning, loading and fixed locations are allowed again.
   routeLocked() { return Boolean(this.state.route && this.state.session && this.state.route.status !== 'completed'); }
   assertRouteEditable() {
+    this.assertNotScheduled();
     if (this.state.busy || this.routeLocked()) throw new Error('Wait for the route to arrive or restore real location before changing the route.');
   }
+  assertNotScheduled() { if (this.state.schedule) throw new Error('Cancel the scheduled start first.'); }
   usePlannedRoute(route) {
     this.routePath = measurePath(route.coordinates);
     this.plannedRoute = route;
@@ -630,7 +671,40 @@ export class Controller extends EventEmitter {
     this.assertRouteEditable();
     return this.usePlannedRoute(route);
   }
+  // Looks near one stop, only when the user asks for walks to and from the car.
+  async findParking(input) {
+    const point = place(input);
+    this.assertRouteEditable();
+    return this.router.parking(point);
+  }
+  // A trip uses a speed for each travel mode, all checked like a route's single speed.
+  tripOptions(route, input) {
+    const { realistic, gateMinutes } = this.routeOptions({ mode: 'walk' }, { ...input, mode: null, topSpeedMph: null });
+    if (input.speeds != null && typeof input.speeds !== 'object') throw new Error('Invalid route speeds.');
+    if (this.guarded() && !realistic && route.legs.some(leg => leg.mode === 'fly')) throw new Error('Turn on Realistic motion for flights, or turn off Keep travel believable in Settings.');
+    const speeds = Object.fromEntries(Object.keys(MODES).map(mode => {
+      const mph = input.speeds?.[mode];
+      if (mph != null && !Number.isFinite(mph)) throw new Error('Invalid route speed.');
+      const speed = clampSpeedMph(mode, mph ?? MODES[mode].defaultMph);
+      return [mode, this.guarded() ? guardSpeedMph(mode, speed) : speed];
+    }));
+    const mode = route.legs[0].mode;
+    return { mode, realistic, topSpeedMph: speeds[mode], speeds, gateMinutes: gateMinutes ?? clampGateMinutes(input.gateMinutes, this.guarded()) };
+  }
+  // The airport maps at both ends of the planned flight, which following a real plane relies on.
+  async followedAirports() {
+    const route = this.plannedRoute, leg = singleFlight(route);
+    if (!(route?.legs ?? [route]).some(item => item?.provider === 'flight')) throw new Error('Plan a Fly route first.');
+    if (!leg) throw new Error('Wraith can follow one real flight at a time. Plan a route with one flight between two stops.');
+    const { departure, arrival } = leg.profile.flights[0];
+    if (!departure || !arrival) throw new Error('Wraith needs an airport map at both stops to follow a real flight. Put each stop on an airport.');
+    const [from, to] = await Promise.all([departure, arrival].map(end => this.router.airports.read(end.airport)));
+    return { from, to };
+  }
+  // Real flights for the planned route, or the one typed in.
+  async findFlights(number) { return this.flights.find({ ...await this.followedAirports(), number: text(number) }); }
   routeOptions(route, input = {}) {
+    if (route.kind === 'trip') return this.tripOptions(route, input);
     // Routed paths follow one network; a recorded GPX track can be replayed in any mode.
     const mode = route.provider === 'gpx' && MODES[input.mode] ? input.mode : MODES[route.mode] ? route.mode : 'drive';
     if (input.realistic != null && typeof input.realistic !== 'boolean') throw new Error('Invalid realistic motion setting.');
@@ -657,34 +731,198 @@ export class Controller extends EventEmitter {
   }
   routeRunningMessage(route = this.state.route) {
     if (route?.kind === 'wander') return route.phase === 'walking' ? 'Walking to a new spot in the wander area. Sending a location every second.' : 'Lingering for a moment before the next walk.';
+    if (route?.following) {
+      const flight = this.followedFlight();
+      return `${flight.message()}${route.kind === 'trip' && flight.diverted ? ' The trip ends there.' : ''}`;
+    }
+    if (route?.kind === 'trip') {
+      const stops = this.plannedRoute?.stops ?? [], to = stops[route.toStop]?.label ?? 'the next stop';
+      const doing = route.staying ? `Staying at ${to}` : route.link ? `Walking near ${to}` : `${MODES[route.mode].verb} to ${to}`;
+      return `${doing}. Sending a location every second.`;
+    }
     if (route?.mode === 'fly') return route.realistic ? 'Flying with a gate wait, taxi, takeoff, cruise and landing for each flight. Sending a location every second.' : `Flying at ${Math.round(route.topSpeedMph)} mph. Sending a location every second.`;
     const verb = MODES[route?.mode]?.verb || 'Following the road';
     return route?.realistic ? `${verb} with realistic speeds, corners and stops. Sending a location every second.` : `${verb} at ${Math.round(route?.topSpeedMph ?? CONSTANT_SPEED_MPH)} mph. Sending a location every second.`;
   }
-  async startRoute({ deviceId, routeId, realistic, topSpeedMph, mode, gateMinutes } = {}) {
+  // The one place that turns a planned route or trip into something that moves. Rush hour follows
+  // the computer's clock.
+  newMotion(route, options, { departAt = this.now(), follow = null } = {}) {
+    const motion = createRouteMotion(route, { ...options, departAt: this.trafficClock(departAt), random: this.random });
+    if (!follow) return motion;
+    const leg = singleFlight(route);
+    const flight = new FollowedFlight({ ...follow, route: { ...leg, id: route.id }, airports: this.router.airports, tracker: this.flights, now: this.now, random: this.random });
+    return route.kind === 'trip' ? motion.follow(route.legs.indexOf(leg), flight) : flight;
+  }
+  // The flight that follows a real plane, alone or as one leg of a trip.
+  followedFlight() { return this.motion instanceof FollowedFlight ? this.motion : this.motion?.followed ?? null; }
+  trafficClock(at = this.now()) { return this.state.preferences.rushHour === false ? null : at; }
+  // Checks everything that can be checked before the phone is touched.
+  async prepareRoute({ deviceId, routeId, realistic, topSpeedMph, mode, gateMinutes, speeds, follow } = {}) {
     const route = this.plannedRoute;
     if (!route || route.id !== routeId) throw new Error('Plan the route before starting.');
     if (this.routeLocked()) throw new Error('Restore real location before starting another route, or wait for this one to arrive.');
-    const options = this.routeOptions(route, { realistic, topSpeedMph, mode, gateMinutes });
-    const gate = route.profile?.flights?.[0]?.departure;
+    const options = this.routeOptions(route, { realistic: follow ? true : realistic, topSpeedMph, mode, gateMinutes, speeds });
+    const gate = (route.legs?.[0] ?? route).profile?.flights?.[0]?.departure;
     this.assertNoJump(deviceId, pointAlong(this.routePath, 0), gate ? `This flight leaves from ${gate.gate ? `gate ${gate.gate} at ` : ''}${gate.airport}. Drive or walk there first` : undefined);
-    const motion = createMotion(this.routePath, route.profile, { ...options, random: this.random });
+    if (!follow) return { route, options };
+    const callsign = flightCallsign(follow.callsign), airports = await this.followedAirports();
+    if (this.plannedRoute !== route || this.routeLocked()) throw new Error('The route changed. Start it again.');
+    return { route, options, follow: { ...airports, callsign, underway: follow.underway === true } };
+  }
+  // `motion` is the one a scheduled start was timed with, so its lights and waits stay the same.
+  async startRoute(input = {}, { motion } = {}) {
+    const { deviceId } = input, { route, options, follow } = await this.prepareRoute(input);
+    motion ??= this.newMotion(route, options, { follow });
+    this.clearSchedule();
+    return this.playRoute(deviceId, route, options, motion, motion.remainingSeconds());
+  }
+  async playRoute(deviceId, route, options, motion, totalSeconds) {
+    const start = currentPoint(motion);
     this.wander = null;
     // Set before the first command so a failed start can still be resumed.
-    this.motion = motion;
-    await this.applyLocation({ deviceId, ...pointAlong(this.routePath, 0), label: `Route to ${route.waypoints.at(-1).label}` }, route, { ...options, remainingSeconds: motion.remainingSeconds() });
+    this.motion = motion; this.totalSeconds = totalSeconds; this.playedOptions = options;
+    this.interrupted = null; this.state.unfinished = null;
+    this.unfinished?.start(route, options).catch(() => {});
+    const extra = { traveledMeters: motion.distance, ...(route.kind === 'trip' ? { kind: 'trip', progress: this.progress(), speeds: options.speeds, ...this.tripPosition(motion) } : motion instanceof FollowedFlight ? { following: motion.label } : {}) };
+    this.savePosition(route.id);
+    await this.applyLocation({ deviceId, ...start, label: `${route.kind === 'trip' ? 'Trip' : 'Route'} to ${route.waypoints.at(-1).label}` }, route, { ...options, remainingSeconds: motion.remainingSeconds(), extra });
     if (this.closing || this.suspended || this.state.session?.status !== 'active' || this.state.route?.status !== 'starting') return this.snapshot();
     this.state.route.status = 'running';
     this.state.route.message = this.routeRunningMessage();
     this.routeStepAt = this.clock();
     this.scheduleRouteTick(); this.notify(); return this.snapshot();
   }
+  // Starts the planned route later, at a time to leave or in time to arrive. Never saved: like a
+  // running route, it ends when Wraith closes.
+  async scheduleRoute({ leaveAt = null, arriveAt = null, ...start } = {}) {
+    const now = this.now(), target = leaveAt ?? arriveAt;
+    if ((leaveAt == null) === (arriveAt == null) || !Number.isFinite(target)) throw new Error('Choose a time to leave or a time to arrive.');
+    if (target <= now || target > now + SCHEDULE_AHEAD_MS) throw new Error('Choose a time within the next 24 hours.');
+    if (this.state.busy) throw new Error('Wait for the current device operation to finish.');
+    // Only the plane decides when it lands.
+    if (start.follow && arriveAt != null) throw new Error('A real plane decides when you arrive. Choose Leave at instead.');
+    // By the start, a plane that is leaving now is long gone, so wait for the next one with its number.
+    if (start.follow) start.follow = { ...start.follow, underway: false };
+    const { route, options, follow } = await this.prepareRoute(start);
+    this.device(start.deviceId);
+    const motion = this.newMotion(route, options, { departAt: target, follow });
+    const secondsFrom = at => { motion.setClock?.(at); return motion.remainingSeconds(); };
+    const leave = leaveAt ?? departureFor(secondsFrom, arriveAt);
+    if (leave < now) throw new Error(`To arrive by ${clockTime(arriveAt)} you'd have to leave at ${clockTime(leave)}, which has passed. Choose a later time.`);
+    this.clearSchedule();
+    this.scheduled = { start, motion };
+    this.state.schedule = { routeId: route.id, deviceId: start.deviceId, leaveAt: leave, arriveAt: follow ? null : leave + secondsFrom(leave) * 1000, label: route.waypoints.at(-1).label };
+    this.armSchedule(); this.notify(); return this.snapshot();
+  }
+  async cancelSchedule() { this.clearSchedule(); this.notify(); return this.snapshot(); }
+  clearSchedule() { clearTimeout(this.scheduleTimer); this.scheduleTimer = null; this.scheduled = null; this.state.schedule = null; }
+  // Short timers, because a long one drifts when the computer sleeps or its clock changes.
+  armSchedule(delay = Math.min(SCHEDULE_CHECK_MS, Math.max(0, this.state.schedule.leaveAt - this.now()))) {
+    clearTimeout(this.scheduleTimer);
+    this.scheduleTimer = setTimeout(() => this.checkSchedule(), delay);
+    this.scheduleTimer.unref?.();
+  }
+  async checkSchedule() {
+    const { schedule } = this.state, scheduled = this.scheduled;
+    if (!schedule || this.closing) return;
+    const lateMs = this.now() - schedule.leaveAt;
+    if (lateMs < 0) { this.armSchedule(); return; }
+    const ready = !this.state.busy && !this.suspended && this.state.devices.some(device => device.id === schedule.deviceId && device.state === 'ready' && device.connection === (this.state.preferences.connection || 'usb'));
+    if (!ready && lateMs <= SCHEDULE_LATE_MS) { this.armSchedule(SCHEDULE_RETRY_MS); return; }
+    try {
+      if (lateMs > SCHEDULE_LATE_MS) throw new Error('Your phone or computer wasn\'t ready in time. Start the route yourself, or choose a new time.');
+      await this.startRoute(scheduled.start, scheduled);
+    } catch (error) {
+      this.clearSchedule();
+      const message = `The route to ${schedule.label} didn't start at ${clockTime(schedule.leaveAt)}. ${error.message}`;
+      this.state.warning = message;
+      this.alert('attention', 'Scheduled route didn\'t start', message);
+      this.notify();
+    }
+  }
+  // A place too far from the start would make the scheduled route refuse to start later.
+  assertNearScheduledStart(point) {
+    if (!this.state.schedule || !this.guarded()) return;
+    const start = pointAlong(this.routePath, 0);
+    if (distanceBetween([point.longitude, point.latitude], [start.longitude, start.latitude]) > JUMP_WARN_METERS) throw new Error('Your scheduled route starts too far from this place. Choose a place near its start, or cancel the scheduled start first.');
+  }
+  tripPosition(motion) {
+    const { mode, link, fromStop, toStop } = motion.current;
+    return { mode, link, fromStop, toStop, staying: motion.staying, following: motion.following };
+  }
+  // Follows a trip into its next leg or stay, which changes the mode, speed and message shown.
+  followLeg(route) {
+    const next = this.tripPosition(this.motion);
+    if (Object.entries(next).every(([key, value]) => route[key] === value)) return;
+    Object.assign(route, next, { topSpeedMph: route.speeds[next.mode], flightPhase: null });
+    if (route.status === 'running') route.message = this.routeRunningMessage();
+    this.savePosition(route.id);
+  }
+  // The share of the planned time that has gone, waits included.
+  progress() {
+    const { motion } = this;
+    if (motion.done) return 1;
+    // The time a real plane still needs is unknown at the gate, so go by distance.
+    if (motion instanceof FollowedFlight) return Math.min(1, motion.distance / motion.totalMeters);
+    return this.totalSeconds ? Math.min(1, Math.max(0, 1 - motion.remainingSeconds() / this.totalSeconds)) : 1;
+  }
+  savePosition(routeId) {
+    if (!this.unfinished || !this.motion) return;
+    this.positionSavedAt = this.now();
+    this.unfinished.move({ routeId, ...savePosition(this.motion), progress: this.progress(), at: new Date(this.now()).toISOString() }).catch(() => {});
+  }
+  forgetUnfinished() {
+    this.interrupted = null; this.state.unfinished = null;
+    this.unfinished?.clear().catch(() => {});
+  }
+  // Continues, from where it stopped, a route that was playing when Wraith closed. Only ever on request.
+  async continueUnfinished({ deviceId } = {}) {
+    if (!this.interrupted) throw new Error('There is no unfinished route to continue.');
+    this.assertRouteEditable();
+    const { route, options: saved, position } = this.interrupted;
+    const options = this.routeOptions(route, saved ?? {});
+    const motion = this.newMotion(route, options), totalSeconds = motion.remainingSeconds();
+    restorePosition(motion, position);
+    this.assertNoJump(deviceId, currentPoint(motion), 'Travel to where it stopped first');
+    this.device(deviceId);
+    this.usePlannedRoute(route);
+    return this.playRoute(deviceId, route, options, motion, totalSeconds);
+  }
+  async discardUnfinished() {
+    if (this.state.unfinished) this.forgetUnfinished();
+    this.notify(); return this.snapshot();
+  }
   async updateRouteOptions(input = {}) {
     const route = this.state.route;
     if (!route || route.status === 'completed' || (!this.motion && route.kind !== 'wander')) throw new Error('There is no route in progress.');
+    if (Object.hasOwn(input, 'follow') || (route.following && route.kind !== 'trip')) return this.stopFollowing(input);
+    if (route.kind === 'trip') {
+      // The speed slider belongs to the way you are travelling now.
+      const { speeds, realistic } = this.tripOptions(this.plannedRoute, { realistic: input.realistic ?? route.realistic, speeds: { ...route.speeds, ...(input.topSpeedMph == null ? {} : { [route.mode]: input.topSpeedMph }) } });
+      this.motion.setOptions({ realistic, speeds });
+      Object.assign(route, { realistic, speeds, topSpeedMph: speeds[route.mode], remainingSeconds: this.motion.remainingSeconds() });
+      // The bar stays where it is and moves at the new pace from here.
+      if (route.progress < 1) this.totalSeconds = route.remainingSeconds / (1 - route.progress);
+      this.notify(); return this.snapshot();
+    }
     const options = this.routeOptions({ ...route, provider: null }, { realistic: route.kind === 'wander' ? true : input.realistic ?? route.realistic, topSpeedMph: input.topSpeedMph ?? route.topSpeedMph });
     this.motion?.setOptions(options);
     Object.assign(route, { realistic: options.realistic, topSpeedMph: options.topSpeedMph, remainingSeconds: route.kind === 'wander' ? null : this.motion.remainingSeconds() });
+    if (route.status === 'running') route.message = this.routeRunningMessage();
+    this.notify(); return this.snapshot();
+  }
+  // A flight that never shows up shouldn't strand the phone at the gate: Wraith can fly the route itself.
+  stopFollowing(input) {
+    const route = this.state.route, planned = this.plannedRoute;
+    if (input.follow !== null) throw new Error('The real plane sets the speed of this flight.');
+    if (!route.following || this.followedFlight().stage !== 'gate') throw new Error('Your flight has already left the gate, so it stays with the real plane.');
+    if (route.kind === 'trip') this.motion.unfollow();
+    else {
+      const options = this.routeOptions(planned, { realistic: true, topSpeedMph: input.topSpeedMph ?? route.topSpeedMph, gateMinutes: input.gateMinutes ?? route.gateMinutes });
+      this.motion = this.newMotion(planned, options); this.totalSeconds = this.motion.remainingSeconds();
+      Object.assign(route, { ...options, distanceMeters: planned.distanceMeters, traveledMeters: 0 });
+    }
+    Object.assign(route, { following: null, remainingSeconds: this.motion.remainingSeconds() });
     if (route.status === 'running') route.message = this.routeRunningMessage();
     this.notify(); return this.snapshot();
   }
@@ -692,6 +930,12 @@ export class Controller extends EventEmitter {
   guardCurrentSpeed() {
     const route = this.state.route;
     if (!this.routeLocked()) return;
+    if (route.kind === 'trip') {
+      route.speeds = Object.fromEntries(Object.entries(route.speeds).map(([mode, mph]) => [mode, guardSpeedMph(mode, mph)]));
+      this.motion?.setOptions({ speeds: route.speeds });
+      Object.assign(route, { topSpeedMph: route.speeds[route.mode], remainingSeconds: this.motion.remainingSeconds() });
+      return;
+    }
     const topSpeedMph = guardSpeedMph(route.mode, route.topSpeedMph);
     if (topSpeedMph === route.topSpeedMph) return;
     route.topSpeedMph = topSpeedMph;
@@ -707,6 +951,7 @@ export class Controller extends EventEmitter {
     const autoResume = automatic && route.status === 'running' && this.state.preferences.autoResume !== false;
     const next = autoResume ? ` ${this.tripName()} continues from this point once your phone answers steadily.` : automatic ? ' Press Resume when your phone is connected.' : '';
     Object.assign(route, { status: 'paused', message: message + next, autoResume, pausedAt: this.now(), pauseAlerted: false });
+    if (route.kind !== 'wander') this.savePosition(route.id);
     this.health.onTime = 0;
   }
   // Also turns an automatic pause into one that waits for Resume.
@@ -745,10 +990,10 @@ export class Controller extends EventEmitter {
   // What an Android phone can report besides coordinates. iPhones accept coordinates only.
   motionFix(current) {
     if (current.platform !== 'android') return {};
-    const motion = this.motion, speed = motion && !motion.done ? motion.speed : 0;
+    const motion = this.motion, speed = motion && !motion.done ? motion.speed : 0, leg = motion?.current?.motion ?? motion;
     const altitude = speed ? motion.altitudeMeters?.() ?? null : null;
     // GPS has no direction for a phone that isn't moving.
-    return { speed, bearing: speed > 0.3 ? headingAlong(this.routePath, motion.distance) : null, altitude, accuracy: 5 };
+    return { speed, bearing: speed > 0.3 ? leg.heading ?? headingAlong(leg.path, leg.distance) : null, altitude, accuracy: 5 };
   }
   // The Android helper repeats its last fix, so a route that stops must also stop reporting a speed.
   async sendStandstill() {
@@ -787,6 +1032,7 @@ export class Controller extends EventEmitter {
         let point, distance = 0;
         if (route.kind === 'wander') point = this.wanderStep(route, elapsed / 1000);
         else {
+          this.motion.setClock?.(this.now());
           const step = this.motion.step(elapsed / 1000);
           ({ point, distance } = step);
           Object.assign(route, {
@@ -794,6 +1040,9 @@ export class Controller extends EventEmitter {
             speedMph: step.speedMps / MPS_PER_MPH, waiting: step.waiting, waitSeconds: step.waitSeconds, ...(step.phase ? { flightPhase: step.phase } : {}),
             limitMph: step.limitMps == null ? null : step.limitMps / MPS_PER_MPH, limitPosted: step.posted,
           });
+          this.followPlane(route);
+          if (route.kind === 'trip') { route.progress = this.progress(); this.followLeg(route); }
+          if (this.now() - this.positionSavedAt >= POSITION_SAVE_MS) this.savePosition(route.id);
         }
         // Record the attempted point before sending. Recovery holds this point;
         // it never advances the route while transport state is uncertain.
@@ -806,13 +1055,14 @@ export class Controller extends EventEmitter {
         current.refreshCount = (current.refreshCount || 0) + 1;
         current.refreshIntervalMs = 1000; current.refreshSource = 'command-ack';
         this.noteAnswer(current);
-        if (route.kind !== 'wander' && distance >= route.distanceMeters) {
+        if (route.kind !== 'wander' && this.motion.done) {
           route.status = 'completed'; route.speedMph = 0; route.waiting = false;
           route.message = 'Arrived. Your phone holds the destination. Plan another route, set a fixed location, or restore real location.';
           // The destination becomes a held place, so natural drift applies there too.
           current.anchor = { latitude: point.latitude, longitude: point.longitude };
+          this.forgetUnfinished();
           await this.persist();
-          this.alert('arrived', 'Route arrived', `Your phone reached ${this.plannedRoute?.waypoints?.at(-1)?.label || 'the destination'} and is holding it there.`);
+          this.alert('arrived', `${this.tripName()} arrived`, `Your phone reached ${this.motion.landedAt?.name || this.plannedRoute?.waypoints?.at(-1)?.label || 'the destination'} and is holding it there.`);
         } else if (this.clock() - started >= 1000) {
           slow = true;
           this.pauseRouteMotion('Location updates are taking longer than a second.', true);
@@ -829,6 +1079,25 @@ export class Controller extends EventEmitter {
     if (slow) await this.sendStandstill();
     if (route.status === 'completed') this.startDrift(current);
     this.scheduleRouteTick(Math.max(1, 1000 - (this.clock() - started)));
+  }
+  // Listens for the real plane, from shortly before the phone needs it. The way ahead changes with
+  // the plane, so the route on the map and in the library follows it.
+  followPlane(route) {
+    const flight = this.followedFlight(), trip = route.kind === 'trip';
+    if (!flight) return;
+    // Keeps listening while the route is paused, so the phone can catch up with the plane afterwards.
+    if (!trip || this.motion.secondsUntilFollowed() < WATCH_AHEAD_SECONDS) flight.watch(() => this.followedFlight() === flight && this.routeLocked() && !this.closing);
+    const { version, flown } = flight;
+    if (version && version !== route.pathVersion) {
+      const planned = this.plannedRoute;
+      this.usePlannedRoute(trip ? replaceFlight(planned, flown, flight.diverted ? flight.landedAt.name : null) : { ...flown, name: planned.name });
+      route.pathVersion = version;
+      // If Wraith closes, the route continues along what was flown, without the real plane.
+      this.unfinished?.start(this.plannedRoute, this.playedOptions).catch(() => {});
+      this.savePosition(route.id);
+    }
+    route.distanceMeters = trip ? this.motion.total : flight.totalMeters;
+    if (route.following) route.message = this.routeRunningMessage(route);
   }
   // Desktop notifications are delivered by the main process, filtered by preferences.
   alert(type, title, body) {
@@ -895,6 +1164,7 @@ export class Controller extends EventEmitter {
     if (topSpeedMph != null && !Number.isFinite(topSpeedMph)) throw new Error('Invalid walking speed.');
     if (this.routeLocked()) throw new Error('Restore real location before wandering, or wait for the route to arrive.');
     this.assertNoJump(deviceId, center);
+    this.assertNotScheduled();
     const id = randomUUID(), origin = { latitude: center.latitude, longitude: center.longitude };
     const wander = { id, center: origin, radiusMeters, origin, drift: new GpsDrift({ sigma: 3, tau: 20, random: this.random }), lingerUntil: this.clock(), nextLeg: null, planning: null };
     this.motion = null;
@@ -982,7 +1252,7 @@ export class Controller extends EventEmitter {
     if (!this.plannedRoute) throw new Error('Plan or import a route first.');
     // A recorded track plays in whichever mode is chosen, so save it with that one.
     if (this.plannedRoute.provider === 'gpx' && MODES[mode]) this.plannedRoute = { ...this.plannedRoute, mode };
-    const record = await this.library.save(this.plannedRoute, name || this.plannedRoute.name || `Route to ${this.plannedRoute.waypoints.at(-1).label}`);
+    const record = await this.library.save(this.plannedRoute, name || this.plannedRoute.name || `${this.plannedRoute.kind === 'trip' ? 'Trip' : 'Route'} to ${this.plannedRoute.waypoints.at(-1).label}`);
     this.plannedRoute = { ...this.plannedRoute, name: record.name };
     this.state.savedRoutes = this.library.list();
     this.notify(); return this.snapshot();
@@ -1079,6 +1349,16 @@ export class Controller extends EventEmitter {
       if (typeof input.realisticMotion !== 'boolean') throw new Error('Invalid realistic motion preference.');
       this.state.preferences.realisticMotion = input.realisticMotion;
     }
+    if (input.rushHour != null) {
+      if (typeof input.rushHour !== 'boolean') throw new Error('Invalid typical traffic preference.');
+      this.assertNotScheduled();
+      this.state.preferences.rushHour = input.rushHour;
+      // Applies to a drive in progress too.
+      if (this.motion && this.routeLocked() && this.state.route.kind !== 'wander') {
+        this.motion.setOptions({ departAt: this.trafficClock() });
+        this.state.route.remainingSeconds = this.motion.remainingSeconds();
+      }
+    }
     if (input.routeSpeeds != null) {
       if (typeof input.routeSpeeds !== 'object') throw new Error('Invalid route speeds.');
       const speeds = { ...this.state.preferences.routeSpeeds };
@@ -1098,6 +1378,7 @@ export class Controller extends EventEmitter {
     }
     if (input.travelGuardrails != null) {
       if (typeof input.travelGuardrails !== 'boolean') throw new Error('Invalid travel guardrails setting.');
+      this.assertNotScheduled();
       this.state.preferences.travelGuardrails = input.travelGuardrails;
       if (input.travelGuardrails) this.guardCurrentSpeed();
     }
@@ -1122,10 +1403,12 @@ export class Controller extends EventEmitter {
   }
   async dispose(options) {
     this.closing = true; this.resumeSessionId = null;
+    this.clearSchedule();
     this.pauseRouteMotion();
     this.stopDrift();
     if (this.routeUpdate) await this.routeUpdate.catch(() => {});
     if (this.scanning) await this.scanning.catch(() => {});
+    await this.unfinished?.queue.catch(() => {});
     await Promise.allSettled([...Object.values(this.adapters), ...(this.successor ? [this.successor] : [])].map(adapter => adapter.dispose(options)));
   }
 }

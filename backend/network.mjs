@@ -2,7 +2,7 @@ import {createSocket} from 'node:dgram';
 import {existsSync, readFileSync} from 'node:fs';
 import {networkInterfaces} from 'node:os';
 import {run} from './process.mjs';
-import { BlockList, isIP } from 'node:net';
+import { BlockList, connect, isIP } from 'node:net';
 
 // Only identify the active Wi-Fi interface; SSIDs and network passwords are not read.
 export async function wifiStatus({platform = process.platform, runner = run, interfaces = networkInterfaces, exists = existsSync} = {}) {
@@ -34,22 +34,51 @@ const sourceAddress = host => new Promise((resolve, reject) => {
   probe.once('error', error => { probe.close(); reject(error); });
   probe.connect(9, host, () => { const {address} = probe.address(); probe.close(); resolve(address); });
 });
+const linuxLinkType = name => readFileSync(`/sys/class/net/${name}/type`, 'utf8').trim();
+function isTunnelAdapter(name, { platform, linkType }) {
+  if (platform === 'win32') return /tailscale|nordlynx/i.test(name);
+  if (platform === 'darwin') return name.startsWith('utun');
+  try { return linkType(name) === '65534'; } catch { return false; } // ARPHRD_NONE: tun and WireGuard, never Ethernet or Wi-Fi.
+}
 /**
  * Whether this computer would reach the address through Tailscale or Nord Meshnet. Some ordinary
  * networks hand out addresses in the same range, and nothing there proves which device answers.
  * Same rule as on_private_tunnel in sidecar/ios_bridge.py: Windows names the app's adapter; macOS
  * and Linux only show that it is a tunnel, so another VPN in this range passes there.
  */
-export async function onPrivateTunnel(host, {platform = process.platform, interfaces = networkInterfaces, source = sourceAddress, linkType = name => readFileSync(`/sys/class/net/${name}/type`, 'utf8').trim()} = {}) {
+export async function onPrivateTunnel(host, {platform = process.platform, interfaces = networkInterfaces, source = sourceAddress, linkType = linuxLinkType} = {}) {
   try {
     const address = await source(host);
     if (!isTailscaleAddress(address)) return false;
     const name = Object.entries(interfaces()).find(([, addresses]) => addresses.some(item => item.address === address))?.[0];
-    if (!name) return false;
-    if (platform === 'win32') return /tailscale|nordlynx/i.test(name);
-    if (platform === 'darwin') return name.startsWith('utun');
-    return linkType(name) === '65534'; // ARPHRD_NONE: tun and WireGuard, never Ethernet or Wi-Fi.
+    return Boolean(name) && isTunnelAdapter(name, {platform, linkType});
   } catch { return false; }
+}
+/**
+ * The private networks that are on here: 'tailscale', 'meshnet', or null for one whose adapter
+ * name doesn't say, as on macOS. `addresses` are this computer's own addresses on them.
+ */
+export function privateTunnels({platform = process.platform, interfaces = networkInterfaces, linkType = linuxLinkType} = {}) {
+  const apps = [], addresses = [];
+  let nord = false;
+  for (const [name, entries] of Object.entries(interfaces())) {
+    nord ||= /nordlynx/i.test(name);
+    const own = entries.map(item => item.address).filter(isTailscaleAddress);
+    if (!own.length || !isTunnelAdapter(name, {platform, linkType})) continue;
+    apps.push(/tailscale/i.test(name) ? 'tailscale' : /nordlynx/i.test(name) ? 'meshnet' : null);
+    addresses.push(...own);
+  }
+  return {apps, addresses, nordWithoutMeshnet: nord && !apps.includes('meshnet')};
+}
+/** Opens and closes one connection. 'refused' still means that a device is there. */
+export function probe(host, port, {timeoutMs = 4000} = {}) {
+  return new Promise(resolve => {
+    const socket = connect({host, port});
+    const finish = answer => { clearTimeout(timer); socket.destroy(); resolve(answer); };
+    const timer = setTimeout(() => finish('silent'), timeoutMs);
+    socket.once('connect', () => finish('open'));
+    socket.once('error', error => finish(error.code === 'ECONNREFUSED' ? 'refused' : 'silent'));
+  });
 }
 /** Only the ranges Tailscale and Nord Meshnet use: Wraith relies on them to prove which device answers there. */
 export function tailscaleAddress(value) {

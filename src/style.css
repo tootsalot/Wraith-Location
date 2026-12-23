@@ -214,7 +214,7 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 /* Library replaces the controls in the same column. */
 .library-view { display: none; flex-direction: column; gap: 14px; }
 .show-library .library-view { display: flex; }
-.show-library .location-modes[aria-label="Location type"], .show-library #place-section, .show-library #route-controls, .show-library #wifi-prompt { display: none !important; }
+.show-library .location-modes[aria-label="Location type"], .show-library #place-section, .show-library #route-controls, .show-library #wifi-prompt, .show-library #unfinished { display: none !important; }
 .library-head { display: flex; align-items: center; gap: 6px; margin-left: -6px; }
 .library-head h2 { font-size: 17px; font-weight: 600; }
 .library-actions { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
@@ -274,6 +274,14 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .route-stops strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .route-stops small { color: var(--muted); font-size: 12px; }
 .route-stops .route-stops-empty { padding: 10px 0 4px; color: var(--faint); font-size: 13px; }
+.route-stops small label { display: inline-flex; align-items: center; gap: 5px; }
+.route-stops small input { width: 58px; min-height: 24px; padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--sunken); color: var(--text); font: inherit; }
+.route-stops .route-leg { gap: 7px; padding: 3px 0 3px 48px; color: var(--muted); font-size: 12px; }
+.route-stops .route-leg::before { height: 100%; top: 0; }
+.route-leg svg { width: 14px; height: 14px; }
+.route-leg select { min-height: 24px; padding: 2px 4px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--sunken); color: var(--text); font: inherit; }
+.route-leg select:disabled { border-color: transparent; background: none; appearance: none; opacity: 1; }
+.route-leg .text-button { margin-left: auto; font-size: 12px; white-space: nowrap; }
 .route-stop-grip { width: 12px; display: grid; place-items: center; color: var(--faint); }
 .route-stop-grip svg { width: 14px; height: 14px; }
 .route-stop-number { position: relative; z-index: 1; width: 24px; height: 24px; flex: none; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: 50%; background: var(--raised); font-size: 12px; font-weight: 600; }
@@ -290,6 +298,10 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .route-plan-actions .secondary-button { width: 100%; }
 .route-provider { margin: 10px 0 0; color: var(--faint); font-size: 11px; line-height: 1.45; }
 .motion-settings { margin: 16px 0 14px; padding-top: 16px; border-top: 1px solid var(--line); }
+.follow-form { display: flex; gap: 8px; margin: 12px 0 8px; }
+.follow-form input { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); font-size: 13px; }
+.flight-result[aria-pressed="true"] { background: var(--raised); box-shadow: inset 0 0 0 1px var(--accent); }
+#follow-stop { width: 100%; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer; }
 .setting-row > span { display: flex; flex-direction: column; gap: 2px; }
 .setting-row strong { font-weight: 500; }
@@ -297,6 +309,9 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .speed-row { display: flex; align-items: baseline; justify-content: space-between; margin: 16px 0 4px; font-weight: 500; }
 .speed-row output { color: var(--accent); font-weight: 600; }
 .speed-slider { width: 100%; margin: 6px 0 0; accent-color: var(--accent); }
+.motion-settings .speed-slider ~ .setting-row { margin-top: 16px; }
+.when-settings { margin-bottom: 14px; }
+.when-settings .text-input { margin-top: 8px; }
 .motion-settings .settings-note { margin-top: 4px; font-size: 12px; }
 
 /* While a route owns the phone, editing controls step aside. */
@@ -328,6 +343,7 @@ html.host-mac.desktop-app .wordmark { width: 216px; }
 .route-stop-marker.destination { background: var(--route); color: var(--accent-ink); }
 .route-stop-marker.editable { cursor: grab; }
 .route-line { stroke: var(--route); stroke-opacity: 0.95; stroke-linecap: round; stroke-linejoin: round; }
+.route-line.walk { stroke-dasharray: 1 9; }
 .route-casing { stroke: var(--bg); stroke-opacity: 0.75; stroke-linecap: round; stroke-linejoin: round; }
 .route-location-dot { fill: var(--live); fill-opacity: 1; stroke: var(--surface); stroke-width: 3; filter: drop-shadow(0 0 7px var(--live)); }
 
@@ -426,6 +442,8 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
 .leave-list svg { flex: none; width: 16px; height: 16px; margin-top: 2px; }
 .leave-list .good svg { color: var(--good); }
 .leave-list .bad svg { color: var(--warn); }
+.check-list { margin: 12px 0; }
+.check-list strong { display: block; color: var(--text); font-weight: 600; }
 .settings-group > .setting-row + .setting-row { margin-top: 14px; }
 .wifi-form { display: grid; gap: 8px; margin-top: 16px; }
 .wifi-form .secondary-button { justify-self: start; margin-top: 4px; }

@@ -277,12 +277,17 @@ export class AndroidAdapter {
     }));
   }
 
+  // The phone's own Wi-Fi address, or null when it isn't on Wi-Fi.
+  async wifiAddress(serial) {
+    const {stdout} = await this.shell(serial, ['ip', '-o', '-4', 'addr', 'show']);
+    const address = stdout.match(/\b(?:wlan|wifi)\d+\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})\//)?.[1];
+    return address && isIP(address) === 4 && !/^(?:127\.|169\.254\.|0\.)/.test(address) ? address : null;
+  }
+
   async prepareWifi(device) {
     if (this.connection !== 'usb' || device.connection !== 'usb') throw new Error('Connect this Android phone by USB first.');
     const serial = await this.assertConnected(device);
-    const {stdout} = await this.shell(serial, ['ip', '-o', '-4', 'addr', 'show']);
-    const address = stdout.match(/\b(?:wlan|wifi)\d+\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})\//)?.[1];
-    const usable = address && isIP(address) === 4 && !/^(?:127\.|169\.254\.|0\.)/.test(address);
+    const address = await this.wifiAddress(serial), usable = Boolean(address);
     const saved = this.tailscale?.serial === serial ? this.tailscaleEndpoint() : null;
     const tailscale = saved && await this.tunnel(this.tailscale.host) ? saved : null;
     const off = 'Neither Tailscale nor Nord Meshnet is connected on this computer. Turn on the one you use, then try again.';

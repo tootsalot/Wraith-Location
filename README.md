@@ -5,7 +5,7 @@ along real roads at a believable pace, as a drive, a bike ride or a walk, or on 
 between airports. Wraith works with iPhone and Android, over a USB cable or Wi-Fi, on
 Windows, macOS and Linux.
 
-![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 32 mph in a 30 zone](docs/images/wraith-route-dark.png)
+![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 28 mph in a 30 zone, with the arrival time in the playback bar](docs/images/wraith-route-dark.png)
 
 **[Download Wraith 0.6.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
@@ -57,7 +57,7 @@ drifts the same way after you arrive.
 ### Follow a route
 
 Choose **Route** and a travel mode: **Drive**, **Bike**, **Walk** or **Fly**. Click the map or
-choose search results to add stops in order (up to 12). For typed coordinates, press **Add
+choose search results to add stops in order (up to 24). For typed coordinates, press **Add
 selected pin**. Drag stops in the list or on the map to change them, then press
 **Plan route** to see the path, distance and estimated time, including waits. **Start route** moves the
 phone to the first stop and sends a new position every second.
@@ -71,7 +71,8 @@ With **Realistic motion** on, Wraith moves like a person would:
   often straight after a stop. Drivers wait 5 to 60 seconds and cyclists 5 to 50, about
   20 on average. Turning without a light sometimes means a short wait for a gap.
 - The estimated time is the average of 25 simulated trips and assumes light
-  traffic, like a weekday evening. It doesn't know about live traffic, rush hour, roadworks or parking.
+  traffic, like a weekday evening. With **Typical traffic** on, busy
+  times of day are slower. It doesn't know about live traffic, holidays, roadworks or parking.
 - Cyclists and walkers move a little below the speed you set.
 - The reported position drifts a few metres, like real GPS, and arrival lands
   exactly on the destination.
@@ -83,7 +84,8 @@ taxis to a gate the same way. Drop the stop on a gate to use that gate, or besid
 use one within 800 m; otherwise Wraith picks any gate. The route shows the gates and runways.
 About 4,100 airports are mapped and 947 of them have gates. Where too little is mapped, taxiing
 is a straight line. Wraith doesn't know the wind, so it uses the long runway that best fits the
-flight's direction. Flights are planned on your computer, so nothing is sent online. With **Realistic motion** on, every flight:
+flight's direction. Flights are planned on your computer, so
+nothing is sent online unless you follow a real plane. With **Realistic motion** on, every flight:
 
 - Waits at the gate for at least your **Gate wait** (45 minutes by default) plus a
   random extra of up to 40%, taxis at about
@@ -94,6 +96,8 @@ flight's direction. Flights are planned on your computer, so nothing is sent onl
   10 minutes. Wind isn't included, so real flights east are often shorter and flights
   west longer.
 
+![A flight waiting for takeoff at O'Hare, with the taxi route from gate G5 to runway 28C on the map](docs/images/wraith-flight-dark.png)
+
 Stops must be at least 20 km apart. Put each stop on the airport itself, for example
 by searching for it, since apps that guess you are flying may look for
 time spent at an airport. On an iPhone, Wraith can send only latitude and longitude:
@@ -103,6 +107,45 @@ gets your speed, direction and accuracy, plus an approximate altitude in the air
 ground, where Wraith doesn't know the elevation). Android still marks the location as
 simulated, and this hasn't been tested on a real Android phone yet. Wraith can't
 promise how any app labels the trip.
+
+### Follow a real flight
+
+On a **Fly** route, turn on **Follow a real flight** and pick a plane, or type a flight number.
+Your phone waits at the gate until the plane takes off, then flies its actual path a few minutes
+behind it and lands where it lands. It needs one flight between two airports Wraith has maps
+for, and the internet the whole way. Positions come from volunteers' receivers through
+[adsb.lol](https://www.adsb.lol), with no account or key. This hasn't been confirmed on a real
+phone yet. See [Follow a real flight](SETUP.md#follow-a-real-flight) for the steps and limits.
+
+![Follow a real flight turned on for a route from Los Angeles to Seattle, with flight UA684 found on the ground](docs/images/wraith-real-flight-dark.png)
+
+### Mix ways of travelling
+
+One route can walk, drive, ride and fly. Between each pair of stops, choose **Drive**, **Bike**,
+**Walk** or **Fly**, and set how many minutes to **Stay** at a stop on the way, such as 20
+minutes for coffee. Wraith plays it all in one go and walks between the terminal and the gate.
+On a drive, **Park and walk** adds a car park or side street within 300 m of each end, with the
+walks to and from the car. See [Plan a trip](SETUP.md#plan-a-trip) for the steps and limits.
+
+![A trip in Chicago and Seattle that walks, stays 20 minutes, drives, flies and drives again, partway through its flight](docs/images/wraith-trip-light.png)
+
+If Wraith closes partway through a route or trip, it offers to continue the next time you open
+it. This hasn't been confirmed on a real phone yet.
+
+### Leave at or arrive by
+
+Above **Start route**, choose **Now**, **Leave at** or **Arrive by** and a time in the next 24
+hours. With **Arrive by**, Wraith works out when to leave, including the traffic it expects.
+It can't be used with a real flight, because the plane decides when you arrive.
+Leave Wraith open, the computer awake and the phone connected. If the phone isn't ready within
+2 minutes of the start, Wraith warns you and doesn't start late. This hasn't been confirmed on
+a real phone yet.
+
+![Arrive by set to 10:05 PM for a drive to Navy Pier, which leaves at 9:53 PM](docs/images/wraith-arrive-by-light.png)
+
+**Typical traffic** slows drives at busy times of day. It uses averages from taxi trips in
+Chicago and New York and your computer's clock, not today's traffic. See
+[Leave at a time or arrive by one](SETUP.md#leave-at-a-time-or-arrive-by-one).
 
 ### Travel guardrails
 
@@ -162,13 +205,23 @@ After a working USB session, Wraith offers to switch the phone to Wi-Fi, and you
 switch back to USB whenever the cable is connected. Neither needs a restore: the current
 place carries over and a running route continues. Routes, flights and wandering also carry on by
 themselves after a [short Wi-Fi drop](#how-sessions-behave). Android 11 and later can also
-pair without a cable. If your Wi-Fi keeps devices apart, an iPhone can connect through
-[Tailscale or Nord Meshnet](SETUP.md#iphone-over-tailscale-or-nord-meshnet-experimental) instead (experimental). The iPhone still has to be on
-Wi-Fi; it can't connect on cellular alone. With Nord, your computer only needs Meshnet on, not
-the VPN connected. Turn off **Post-quantum encryption**, **Stay invisible on LAN** and
-**VPN bypass prevention** in the iPhone's NordVPN app first. [Android can use Tailscale too](SETUP.md#android-over-tailscale-experimental), not yet
-tested on a real Android phone. While it holds a location over Wi-Fi, Wraith asks an iPhone to stay awake,
-which uses more of its battery; it held in a first short test on one iPhone from Windows. See the [Wi-Fi guide](SETUP.md#connect-over-the-same-wi-fi-network).
+pair without a cable.
+
+If your Wi-Fi keeps devices apart, as many apartment and campus networks do, use
+[Tailscale or Nord Meshnet](SETUP.md#iphone-over-tailscale-or-nord-meshnet-experimental)
+(experimental). The iPhone still has to be on Wi-Fi to connect; it can't start on cellular.
+[Android can use Tailscale too](SETUP.md#android-over-tailscale-experimental), not yet tested
+on a real Android phone.
+
+If something doesn't connect, choose **Check my setup** in the connection panel. It looks for
+the usual mistakes, such as saving the computer's address instead of the phone's, Meshnet
+being off, or Tailscale and Nord running together, and says what to fix. It can't read the
+settings on your phone, so it lists those for you to check.
+
+![Check my setup in the connection panel, with one item marked to fix because nothing answered at the saved address](docs/images/wraith-check-setup-light.png)
+
+While it holds a location over Wi-Fi, Wraith asks an iPhone to stay awake, which uses more of
+its battery. See the [Wi-Fi guide](SETUP.md#connect-over-wi-fi).
 
 ### Notifications
 
@@ -226,7 +279,8 @@ Wraith never removes passcodes or changes Find My.
   automatic reconnect. Closing Wraith while it holds a location asks
   first, then restores by default; if that fails, Wraith asks again
   before quitting and keeps a record so you can **Retry** or **Restore** next time.
-  After a restart, nothing resumes on its own.
+  After a restart, nothing resumes on its own. If a route or trip was playing, Wraith offers
+  **Continue** and **Discard**. **Restore real location** ends that offer.
 - **When restore can't happen.** Unplugging, sleep, a force-quit or a crashed helper
   can leave the phone at its simulated location. Reconnect and press **Restore**, or
   restart the phone. If a different phone is connected while an old session is
@@ -238,24 +292,28 @@ Wraith never removes passcodes or changes Find My.
 
 Wraith has no account, telemetry or analytics, and keeps no location history online.
 Your settings, saved places and saved routes stay in local files on your computer.
+So does an unfinished route, until it arrives, is restored or is discarded.
 It contacts these services only:
 
 | Service | When | What is sent |
 | --- | --- | --- |
 | OpenStreetMap tiles | While the map is visible | Map tile requests |
 | Photon (komoot) | When you submit a search | Your search text |
-| Geoapify, only if you add a key | When you submit a search, or set or save a dropped pin | Your search text or the pin's coordinates, with your key |
-| Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route** for a drive, bike ride or walk, and for each walk in wander mode | Stop coordinates, then the planned path for road data |
+| Geoapify, only if you add a key | When you submit a search, set or save a dropped pin, or plan a drive with **Typical traffic** on | Your search text, the pin's coordinates or the drive's stops, with your key |
+| Valhalla (FOSSGIS), with OSRM as fallback | When you press **Plan route** for a drive, bike ride or walk, alone or in a trip, and for each walk in wander mode | Stop coordinates, then the planned path for road data. A trip that drives, rides or walks to or from a flight also sends the gate's coordinates |
+| Valhalla (FOSSGIS) | When you press **Park and walk** | The coordinates of the stops that need parking |
+| adsb.lol, only if you follow a real flight | When you press **Find flights**, and while a route follows the plane | The departure airport's position or the flight number, then the flight number or the plane's code. Wraith also downloads its public list of airline routes. adsb.lol never gets your phone's location |
 | Apple, and GitHub for Apple's developer files | When you press **Prepare** for an iPhone that doesn't have those files loaded, such as the first time or after the phone restarts | A request for the files, which are then kept on your computer, and the iPhone's chip identifiers, which Apple uses to approve them for that phone |
 
 While **Wi-Fi** is chosen, Wraith also tries the last local address your Android phone used
 until it finds the phone. That address is saved only on this computer.
 
 If you save a phone's Tailscale or Nord Meshnet address, Wraith connects straight to that
-address on your own private network. Tailscale and NordVPN are separate apps with their own
+address on your own private network. **Check my setup** also contacts only your phone. Tailscale and NordVPN are separate apps with their own
 accounts and privacy policies.
 
-Planning a flight, playing a route, saved routes and GPX files make no online requests. The public
+Planning a flight, playing a route, saved routes and GPX files make no online requests, except
+while a route follows a real plane. The public
 Photon, Valhalla and OSRM services are free for reasonable use, with no uptime
 guarantee; you can point search at another Photon server in Settings. Geoapify is
 used only with your own key and never with results cached. See
