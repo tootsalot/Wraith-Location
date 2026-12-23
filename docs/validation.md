@@ -3,6 +3,18 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.6.0 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 260 unit tests pass, including the 40 iPhone helper tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes with a fake phone in the real app window on Windows and Linux. |
+| Interface with a simulated iPhone | In a browser, a gate to gate flight and wandering start from the interface, and a recorded track loads with the travel mode it was saved with. A running flight keeps **Realistic motion** on and says why, and a track shorter than 20 km is refused in Fly. No page errors. |
+| Drive times | On 30 Chicago routes, the middle estimate is 0.98 of the median taxi time between 8 and 10 pm on weekdays (City of Chicago taxi trips, March to May 2025), up from 0.72 before. Late morning and midday taxis take longer: 0.81. Downtown routes still come out about 10% short and crosstown streets with fewer lights about 25% long. |
+| Bike times | Checked against the median Divvy member ride on 16 station pairs in April 2026. Most estimates are still a little short. |
+| Real phone | The user tried it on an iPhone from Windows, running from source (December 2026). Which features they used was not recorded, so routes continuing after a drop, gate to gate flights and the new drive times are not confirmed on a phone. |
+| Release check | `scripts/release-notes.mjs --tag v0.6.0` matches package.json and CHANGELOG.md. |
+
 ## 0.5.2 (Windows x64)
 
 | Check | Result |

@@ -29,11 +29,12 @@ to the Electron packaging workflow.
 
 ## Device requirements
 
-- iOS 17.4 or later, USB data cable, phone unlocked and trusted, Developer Mode on.
-- macOS uses its Apple USB service. Windows needs Apple USB services; upstream
-  documents installing iTunes from the Microsoft Store.
-- First preparation may download/cache the personalized developer image and
-  request a device-specific ticket from Apple. It does not install a phone app,
+- iOS 17.4 or later, a USB data cable for the first connection, phone unlocked and trusted, Developer Mode on.
+- macOS uses its Apple USB service. Windows needs Apple's USB service, from
+  Apple Devices or iTunes. Upstream recommends iTunes from Apple's site because the Apple Devices
+  service doesn't find phones over Wi-Fi; Wraith looks for those itself over Bonjour. Linux needs usbmuxd.
+- First preparation may download/cache the personalized developer image from GitHub
+  (raw.githubusercontent.com/doronz88/DeveloperDiskImage) and request a device-specific ticket from Apple. It does not install a phone app,
   change the phone passcode, or enable Developer Mode. Wi-Fi access is turned on only by
   **Switch to Wi-Fi**.
 - With **USB** chosen, no Wi-Fi discovery or fallback is allowed. Every USB lockdown connection
@@ -57,7 +58,7 @@ connections and does not hold the lock used by the location-update loop. A DVT d
 
 Set completes only after the device returns from the DVT set selector. This
 confirms the developer operation, not how a third-party app interprets location.
-For v0.1.1, the bridge reasserts the fixed coordinates on a one-second loop and
+The bridge reasserts the fixed coordinates on a one-second loop and
 awaits every DVT acknowledgement for up to 5 seconds. Once a Wi-Fi session is live it
 waits up to 30 seconds, because a dozing iPhone turns its Wi-Fi off for a while, and it
 asks the phone every minute to stay awake. Each accepted reply

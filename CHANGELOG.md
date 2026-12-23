@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+Tried on one iPhone from Windows before release, running from source. Which features were used wasn't recorded, so anything below that says it isn't confirmed still needs a real phone test.
+
+- Make drives take about as long as real ones in light traffic. City drives came out roughly a quarter to a third shorter than published times, because Wraith drove about 5 mph over every limit and lights cost only a few seconds. Drivers now keep near the limit on freeways and below it on streets, slowest where lights are close together, wait longer at red lights, and sometimes wait for a gap when turning. Playback and the estimated time both change. Bike rides also wait longer at lights. Walks and flights are unchanged. Live traffic and rush hour are still not included.
+- Show a steadier estimate for drives, rides and walks. It is now the average of 25 simulated trips instead of one, which could be lucky or unlucky with red lights.
+- Stop adding made-up red lights to recorded GPX tracks with timestamps, whose speeds already include their stops.
+- Continue a route by itself after a lost connection, computer sleep or slow updates. Wraith used to hold the point and wait for **Resume**, which you can't press when you're away. It now waits for three on-time answers in a row, then continues from the held point without skipping ahead. After 10 minutes it waits for **Resume** again. Choose **Stay paused** to stop one route from continuing, or turn off **Continue routes by themselves** in Settings. Not yet confirmed on a real phone.
+- Carry on at the same speed after a gap of up to 30 seconds, instead of starting again from a standstill. A flight always keeps its speed in the air. Routes, flights and wandering all handle drops the same way, and the app and setup guide now explain what happens.
+- Keep waiting for a phone that dropped off Wi-Fi when another of your phones appears. Wraith used to forget the first phone's location and route straight away.
+- Keep the computer awake while Wraith waits to reconnect a dropped phone. It already did while a location was held or a route was playing, but a drop let the computer go to sleep, so the phone was never picked up again. Restoring lets it sleep normally. Closing a laptop lid, choosing Sleep and restarts for updates still end the connection, and a Windows laptop on battery may go to sleep anyway.
+- Warn you when the phone answers late or goes quiet, before the connection drops, and when the computer goes on battery while it holds a location.
+- Add **Before you leave** to the connection panel. It says whether your phone is on USB or ordinary Wi-Fi, how steadily it has been answering and whether the computer is on battery, and gives you a way to test cellular before you go.
+- Ask before closing Wraith while it holds a location. Closing the window used to restore your real location straight away.
+- Fly from gate to gate. When a stop is at an airport, **Fly** now leaves a real gate, taxis along the real taxiways, waits short of the runway, takes off along it, turns on course, lines up with a runway to land and taxis to a gate. Drop a stop on or beside a terminal to use a gate there; the route shows the gate, terminal and runways it picked. Flights still take about as long as an airline schedule. The maps cover about 4,100 airports, 947 of them with gates, and ship with Wraith, so nothing is looked up online. Not yet confirmed on a real phone. Where an airport has too little mapped, taxiing is a straight line as before. Wraith doesn't know the wind, so it picks the long runway that best fits the flight's direction.
+- Save a recorded GPX track with the travel mode you chose, and bring that mode back when you load it. It used to play in whichever mode was selected at the time.
+- Slow down a route or wander that is already moving when you turn on **Keep travel believable**. The slider showed the lower speed, but the phone kept the old one.
+- Refuse to fly a recorded track shorter than 20 km, as planned flights already do.
+- Keep **Realistic motion** on, and say why, when a flight refuses to turn it off. The switch used to show off while the flight carried on as before.
+- Make **Wander** match **Route**: Wraith remembers its radius, **Resume wandering** waits until the phone is ready, the centre button follows the moving phone, and messages say wandering instead of route.
+- Call the setting **Keep travel believable** in every message. Some called it Travel guardrails, which isn't the name of a switch.
+- Correct outdated or misleading text in the app, README and setup guide: how to add stops, when to unplug, which Windows app an iPhone needs, where the Apple chip Mac installer is, and which online services the first iPhone setup uses.
+
 ## 0.5.2
 
 - Hold a location on an iPhone over Wi-Fi while its screen is off. On battery, a locked iPhone soon turns its Wi-Fi off to save power, which ended the connection. Wraith now asks the iPhone to stay awake for as long as it holds a location over Wi-Fi. The screen should still lock, but the battery will drain faster. Wraith also waits 30 seconds instead of 5 for a phone that goes quiet, and says so in the window. If the phone stays quiet for longer, Wraith reconnects when it answers, as before. In a first short test on one iPhone from Windows, the phone still went quiet at least once with its screen off, but the connection held.

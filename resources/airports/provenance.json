@@ -1,0 +1,11 @@
+{
+  "name": "Airport ground maps",
+  "source": "Overture Maps Foundation, from OpenStreetMap",
+  "release": "2026-12-16.0",
+  "license": "ODbL-1.0",
+  "attribution": "© OpenStreetMap contributors, Overture Maps Foundation",
+  "airportList": "OurAirports (public domain)",
+  "airports": 4121,
+  "withGates": 947,
+  "sha256": "7fc7199355250d0544d70490b38ac8aad03b9fe9fe7c5087dd1adcefe799310a"
+}

@@ -16,6 +16,7 @@ export function createPreviewBridge() {
     recentPlaces: [],
     preferences: {
       restoreOnQuit: true,
+      autoResume: true,
       geocoderUrl: 'https://photon.komoot.io/api/',
       onboardingComplete: false,
       hostPlatform: null,
@@ -25,7 +26,7 @@ export function createPreviewBridge() {
       notifications: { enabled: true, arrived: true, attention: true, autoPaused: true, reconnected: true },
       routeMode: 'drive',
       realisticMotion: true,
-      routeSpeeds: { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes: 45, travelGuardrails: true,
+      routeSpeeds: { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes: 45, wanderRadius: 300, travelGuardrails: true,
       dismissedWifiPrompts: [],
       tailscale: null,
       androidTailscale: null,

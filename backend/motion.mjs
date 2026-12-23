@@ -2,15 +2,23 @@
 // the renderer imports it to estimate durations before a route starts.
 import { MPS_PER_MPH, bearing, offsetPoint, pointAlong } from './geo.mjs';
 
-// Typical drivers sit a little above the posted limit.
-export const DRIVE_OVER_LIMIT_MPH = 6;
+// Driving pace. Clear freeways flow at about the posted limit once slower traffic is averaged
+// in, and streets with frequent lights flow well below it: parking, crossings and other cars
+// all cost speed between the lights. DRIVE_VARIATION_MPH is how far a driver's own pace wanders.
+export const DRIVE_VARIATION_MPH = 6;
+const STREET_MAX_MPS = 24.7; // Above 55 mph a road is a freeway or highway without lights.
+const STREET_PIECE_METERS = 400, SIGNAL_DENSITY_METERS = 800;
+const STREET_FLOW = 0.95, FLOW_LOSS_PER_SIGNAL = 0.03, MIN_STREET_FLOW = 0.7;
+// Turning at a junction without lights: a stop sign, or a gap in traffic to wait for.
+const GIVE_WAY_CHANCE = 0.5, GIVE_WAY_SECONDS = [2, 12];
+const ASSUMED_SIGNALS_PER_KM = 1.5; // Where the routing service gave no signal data.
 export const CONSTANT_SPEED_MPH = 45;
 // Assumed limit where neither the routing service nor a recording gives a speed.
 export const UNKNOWN_ROAD_MPH = 35;
 
 export const MODES = Object.freeze({
-  drive: Object.freeze({ label: 'Drive', verb: 'Driving', minMph: 5, maxMph: 100, defaultMph: 70, accel: 2.0, decel: 2.8, lateral: 2.2, signalChance: 0.28, dwell: [4, 30], jitter: 2.2 }),
-  bike: Object.freeze({ label: 'Bike', verb: 'Cycling', minMph: 3, maxMph: 30, defaultMph: 14, accel: 0.8, decel: 1.6, lateral: 1.8, signalChance: 0.28, dwell: [4, 25], jitter: 2.6, cruise: [0.78, 0.96] }),
+  drive: Object.freeze({ label: 'Drive', verb: 'Driving', minMph: 5, maxMph: 100, defaultMph: 70, accel: 2.0, decel: 2.8, lateral: 2.2, signalChance: 0.35, turnSignalChance: 0.6, dwell: [5, 60], jitter: 2.2 }),
+  bike: Object.freeze({ label: 'Bike', verb: 'Cycling', minMph: 3, maxMph: 30, defaultMph: 14, accel: 0.8, decel: 1.6, lateral: 1.8, signalChance: 0.35, turnSignalChance: 0.5, dwell: [5, 50], jitter: 2.6, cruise: [0.78, 0.96] }),
   walk: Object.freeze({ label: 'Walk', verb: 'Walking', minMph: 1, maxMph: 8, defaultMph: 3.2, accel: 0.7, decel: 1.2, lateral: 0, signalChance: 0.3, dwell: [4, 25], jitter: 3, cruise: [0.86, 1] }),
   // Flights use FlightMotion below; top speed is the cruise ground speed.
   fly: Object.freeze({ label: 'Fly', verb: 'Flying', minMph: 150, maxMph: 650, defaultMph: 520, jitter: 3 }),
@@ -60,7 +68,7 @@ export function clampSpeedMph(mode, mph) {
 // Typical spread, in metres, of the wobble applied to a held place.
 export const DRIFT_LEVELS = Object.freeze({ off: 0, subtle: 2.5, normal: 5 });
 
-// Spatially correlated GPS error: an Ornstein–Uhlenbeck process in metres east and
+// Spatially correlated GPS error: an Ornstein-Uhlenbeck process in metres east and
 // north. A long time constant makes a stationary phone wander slowly, as real fixes do.
 export class GpsDrift {
   constructor({ sigma = DRIFT_LEVELS.subtle, tau = 25, random = Math.random } = {}) {
@@ -129,8 +137,9 @@ export class Motion {
     this.realistic = Boolean(options.realistic);
     this.topSpeedMps = clampSpeedMph(this.mode, options.topSpeedMph ?? CONSTANT_SPEED_MPH) * MPS_PER_MPH;
     this.distance = 0; this.speed = 0; this.dwell = 0; this.factor = 1; this.east = 0; this.north = 0;
-    this.zones = buildZones(path, profile);
     this.signalData = Array.isArray(profile?.signals);
+    this.zones = buildZones(path, profile);
+    if (this.mode === 'drive') this.zones = this.splitStreets(profile);
     this.turns = this.spec.lateral ? findTurns(path) : [];
     this.stops = this.buildStops(profile);
     this.zoneIndex = 0; this.turnIndex = 0; this.stopIndex = 0;
@@ -138,23 +147,55 @@ export class Motion {
   get done() { return this.distance >= this.path.distanceMeters; }
   between(min, max) { return min + (max - min) * this.random(); }
   gaussian() { return Math.sqrt(-2 * Math.log(1 - this.random())) * Math.cos(2 * Math.PI * this.random()); }
+  // Streets become short pieces that each know the share of the limit cars average between
+  // lights there. This is the one place that sets normal driving pace.
+  splitStreets(profile) {
+    const signals = this.signalData ? profile.signals.map(index => this.path.cumulative[index]).sort((a, b) => a - b) : null;
+    let first = 0, end = 0;
+    return this.zones.flatMap(zone => {
+      if (zone.recorded || (zone.limitMps ?? 0) > STREET_MAX_MPS) return [zone];
+      const count = Math.ceil((zone.to - zone.from) / STREET_PIECE_METERS), length = (zone.to - zone.from) / count;
+      return Array.from({ length: count }, (_, i) => {
+        const from = zone.from + i * length, to = i === count - 1 ? zone.to : from + length, middle = (from + to) / 2;
+        let perKm = ASSUMED_SIGNALS_PER_KM;
+        if (signals) {
+          while (signals[first] < middle - SIGNAL_DENSITY_METERS) first++;
+          while (signals[end] <= middle + SIGNAL_DENSITY_METERS) end++;
+          perKm = (end - first) / (2 * SIGNAL_DENSITY_METERS / 1000);
+        }
+        return { ...zone, from, to, flow: Math.max(MIN_STREET_FLOW, STREET_FLOW - FLOW_LOSS_PER_SIGNAL * perKm) };
+      });
+    });
+  }
   buildStops(profile) {
     const candidates = [], total = this.path.distanceMeters;
     if (this.signalData) {
-      for (const index of profile.signals) candidates.push({ at: this.path.cumulative[index], chance: this.spec.signalChance });
+      const { signalChance, turnSignalChance = signalChance } = this.spec;
+      const corners = this.turns.filter(turn => turn.angle >= 60).map(turn => turn.at);
+      let corner = 0;
+      for (const at of profile.signals.map(index => this.path.cumulative[index]).sort((a, b) => a - b)) {
+        while (corners[corner] < at - 40) corner++;
+        // Turning at a light means a shorter green or a gap in oncoming traffic.
+        const turning = corners[corner] <= at + 40;
+        candidates.push({ at, chance: turning ? turnSignalChance : signalChance });
+        while (corners[corner] <= at + 40) corners.splice(corner, 1);
+      }
+      // Corners is now only the turns with no light beside them.
+      for (const at of corners) candidates.push({ at, chance: GIVE_WAY_CHANCE, dwell: GIVE_WAY_SECONDS });
     } else {
       // Without signal data, assume controlled junctions at sharp corners and
-      // occasional lights or crossings on slower roads.
-      for (const turn of this.turns) if (turn.angle >= 60) candidates.push({ at: turn.at, chance: 0.3 });
+      // occasional lights or crossings on slower roads. A recorded track's own speeds
+      // already include its stops.
+      for (const turn of this.turns) if (turn.angle >= 60 && !this.findZone(turn.at).recorded) candidates.push({ at: turn.at, chance: 0.3 });
       for (const zone of this.zones) {
-        if (this.mode === 'drive' && zone.limitMps != null && zone.limitMps > 22) continue;
+        if (zone.recorded || this.mode === 'drive' && zone.limitMps != null && zone.limitMps > 22) continue;
         for (let at = zone.from + this.between(300, 900); at < zone.to; at += this.between(500, 1300)) candidates.push({ at, chance: 0.15 });
       }
     }
     candidates.sort((a, b) => a.at - b.at);
     const stops = [];
     let lastCandidate = -Infinity;
-    for (const { at, chance } of candidates) {
+    for (const { at, chance, dwell = this.spec.dwell } of candidates) {
       // Wide junctions are often mapped as two signal points; treat them as one light.
       const sameJunction = at - lastCandidate < 40;
       lastCandidate = at;
@@ -163,7 +204,7 @@ export class Motion {
       const greenWave = stops.length && at - stops.at(-1).at < 300 ? 0.5 : 1;
       if (this.random() < chance * greenWave) {
         // Most waits are short; a few catch the full cycle.
-        const [shortest, longest] = this.spec.dwell;
+        const [shortest, longest] = dwell;
         stops.push({ at, dwell: shortest + (longest - shortest) * this.random() ** 2 });
       }
     }
@@ -188,8 +229,8 @@ export class Motion {
     const top = this.topSpeedMps;
     if (zone?.recorded && zone.limitMps != null) return Math.max(0.5, Math.min(top, zone.limitMps * (1 + 0.1 * (factor - 1))));
     if (this.mode === 'drive') {
-      if (zone?.limitMps == null) return Math.min(top, (UNKNOWN_ROAD_MPH + DRIVE_OVER_LIMIT_MPH * factor) * MPS_PER_MPH);
-      return Math.min(top, zone.limitMps + DRIVE_OVER_LIMIT_MPH * MPS_PER_MPH * factor);
+      const pace = (zone?.limitMps ?? UNKNOWN_ROAD_MPH * MPS_PER_MPH) * (zone?.flow ?? 1);
+      return Math.min(top, Math.max(pace / 2, pace + DRIVE_VARIATION_MPH * MPS_PER_MPH * (factor - 1)));
     }
     const [low, high] = this.spec.cruise;
     const ratio = low + (high - low) * Math.min(1, Math.max(0, (factor - 0.75) / 0.75));
@@ -295,6 +336,9 @@ export const FLIGHT_GATE_EXTRA = 0.4;
 export const MIN_FLIGHT_METERS = 20000;
 const TAXI_METERS = 1500, TAXI_MPS = 8, TAXI_ACCEL = 0.8, TAXI_DECEL = 1;
 const ROLL_ACCEL = 2.2, ROTATE_MPS = 75, CLIMB_MPS = 130, CLIMB_ACCEL = 0.6, CRUISE_ACCEL = 0.12;
+// With an airport map, planes hold just short of the runway and wait for a gate near it.
+const HOLD_SHORT_METERS = 75, GATE_HOLD_METERS = 250, TOUCHDOWN_METERS = 300, ROLLOUT_MPS = 15;
+const MIN_HOLD_SECONDS = 120, MIN_ARRIVAL_HOLD_SECONDS = 20;
 const APPROACH_MPS = 72, DESCENT_DECEL = 0.15, ROLLOUT_METERS = 1300, BRAKE_DECEL = 2;
 // Aircraft stay near 250 knots low down, then slow again while lining up with the runway.
 const CLIMB_OUT_METERS = 35000, APPROACH_METERS = 90000, FINAL_METERS = 45000, FINAL_MPS = 95;
@@ -327,10 +371,18 @@ export class FlightMotion {
     const indices = Array.isArray(profile?.legs) && profile.legs.length >= 2 ? profile.legs : [0, path.coordinates.length - 1];
     this.legs = indices.slice(1).map((end, i) => {
       const from = path.cumulative[indices[i]], to = path.cumulative[end], length = to - from;
+      const { departure = null, arrival = null } = profile?.flights?.[i] ?? {};
       const taxi = Math.min(TAXI_METERS, length * 0.04), rollout = Math.min(ROLLOUT_METERS, length * 0.04);
-      const taxiOut = from + taxi, touchdown = to - taxi - rollout;
+      const taxiOut = departure ? path.cumulative[departure.runwayStart] : from + taxi;
+      const taxiIn = arrival ? path.cumulative[arrival.runwayExit] : to - taxi;
+      const threshold = arrival && path.cumulative[arrival.runwayStart];
+      const touchdown = arrival ? Math.min(threshold + TOUCHDOWN_METERS, (threshold + taxiIn) / 2) : taxiIn - rollout;
       return {
-        from, to, taxiOut, touchdown, taxiIn: to - taxi, gateHold: to - taxi / 2,
+        from, to, taxiOut, touchdown, taxiIn,
+        hold: departure ? Math.max((from + taxiOut) / 2, taxiOut - HOLD_SHORT_METERS) : taxiOut,
+        gateHold: arrival ? Math.max((taxiIn + to) / 2, to - GATE_HOLD_METERS) : to - taxi / 2,
+        // The waits are sized for an average taxi, so a longer taxi leaves less of them.
+        longTaxiOut: departure ? (taxiOut - from - TAXI_METERS) / TAXI_MPS : 0, longTaxiIn: arrival ? (to - taxiIn - TAXI_METERS) / TAXI_MPS : 0,
         climbOut: taxiOut + Math.min(CLIMB_OUT_METERS, length * 0.15),
         approach: touchdown - Math.min(APPROACH_METERS, length * 0.35), final: touchdown - Math.min(FINAL_METERS, length * 0.2),
       };
@@ -340,10 +392,10 @@ export class FlightMotion {
     this.stops = this.quiet ? [] : this.legs.flatMap(leg => [
       // Boarding never runs to the minute: each flight waits the chosen time plus up to 40% more.
       { at: leg.from, dwell: this.gateSeconds * this.between(1, 1 + FLIGHT_GATE_EXTRA), kind: 'boarding' },
-      { at: leg.taxiOut, dwell: this.between(...FLIGHT_HOLD_SECONDS), kind: 'holding' },
-      { at: leg.gateHold, dwell: this.between(...FLIGHT_ARRIVAL_HOLD_SECONDS), kind: 'parking' },
+      { at: leg.hold, dwell: Math.max(MIN_HOLD_SECONDS, this.between(...FLIGHT_HOLD_SECONDS) - leg.longTaxiOut), kind: 'holding' },
+      { at: leg.gateHold, dwell: Math.max(MIN_ARRIVAL_HOLD_SECONDS, this.between(...FLIGHT_ARRIVAL_HOLD_SECONDS) - leg.longTaxiIn), kind: 'parking' },
     ]);
-    this.holds = this.legs.flatMap(leg => [leg.taxiOut, leg.gateHold]);
+    this.holds = this.legs.flatMap(leg => [leg.hold, leg.gateHold]);
     this.legIndex = 0; this.stopIndex = 0; this.holdIndex = 0;
     if (!this.quiet) this.buildTable();
   }
@@ -388,6 +440,8 @@ export class FlightMotion {
     const limit = (gap, v, decel) => Math.sqrt(v * v + 2 * decel * Math.max(0, gap));
     let allowed = limit(leg.to - d + 0.5, 0, TAXI_DECEL);
     if (d < leg.taxiIn) allowed = Math.min(allowed, limit(leg.taxiIn - d, TAXI_MPS, BRAKE_DECEL));
+    // Planes brake straight after touchdown, then roll to an exit that is farther along.
+    if (d >= leg.touchdown && d < leg.taxiIn) allowed = Math.min(allowed, limit(leg.touchdown + ROLLOUT_METERS - d, ROLLOUT_MPS, BRAKE_DECEL));
     if (d < leg.touchdown) allowed = Math.min(allowed, limit(leg.touchdown - d, APPROACH_MPS, DESCENT_DECEL), limit(leg.final - d, FINAL_MPS, DESCENT_DECEL), limit(leg.approach - d, CLIMB_MPS, DESCENT_DECEL));
     if (d >= leg.taxiOut && d < leg.climbOut) allowed = Math.min(allowed, CLIMB_MPS);
     while (this.holdIndex < this.holds.length && this.holds[this.holdIndex] < d - 0.01) this.holdIndex++;
@@ -492,12 +546,21 @@ export function createMotion(path, profile, options = {}) {
   return options.mode === 'fly' ? new FlightMotion(path, profile, options) : new Motion(path, profile, options);
 }
 
+const ROAD_ESTIMATE_RUNS = 25;
+
 // Expected trip time before playback, and how much of it is waiting (for flights,
 // how much is before leaving the gate, so the rest compares with an airline schedule). Roads use a fixed seed so
 // the estimate is stable while editing; flights use the middle of each random wait.
 export function estimateTrip(path, profile, options) {
   const motion = createMotion(path, profile, { ...options, ...(options.mode === 'fly' ? { random: () => 0.5 } : { seed: 1 }) });
   const gateSeconds = options.mode === 'fly' && motion.realistic ? motion.stops.filter(stop => stop.kind === 'boarding').reduce((sum, stop) => sum + stop.dwell, 0) : 0;
-  return { seconds: motion.remainingSeconds(), waitSeconds: motion.remainingWaitSeconds(), gateSeconds };
+  // One run of red lights can be lucky, so a road estimate averages many.
+  const runs = motion instanceof Motion && motion.realistic ? ROAD_ESTIMATE_RUNS : 1;
+  let seconds = 0, waitSeconds = 0;
+  for (let i = 0; i < runs; i++) {
+    if (i) motion.stops = motion.buildStops(profile);
+    seconds += motion.remainingSeconds() / runs; waitSeconds += motion.remainingWaitSeconds() / runs;
+  }
+  return { seconds, waitSeconds, gateSeconds };
 }
 export function estimateSeconds(path, profile, options) { return estimateTrip(path, profile, options).seconds; }

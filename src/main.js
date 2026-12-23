@@ -10,7 +10,9 @@ import {
 } from 'lucide';
 import { createPreviewBridge } from './preview.js';
 import { measurePath, distanceBetween } from '../backend/geo.mjs';
+import { healthSummary, leaveChecks } from '../backend/health.mjs';
 import { MODES, FLIGHT_GATE_MINUTES, FLIGHT_PHASES, JUMP_WARN_METERS, TRAVEL_GUIDE, clampGateMinutes, clampSpeedMph, estimateTrip, guardSpeedMph, guideWarning } from '../backend/motion.mjs';
+import { WANDER_RADIUS_METERS } from '../backend/validation.mjs';
 import { version } from '../package.json';
 
 const isPreview = !window.wraith;
@@ -58,7 +60,7 @@ const setupGuides = {
       ['Connect and trust', 'Unlock your iPhone, connect it to your Mac with a USB data cable, then tap Trust on the iPhone if prompted.'],
       ['Turn on Developer Mode', 'On iPhone, open Settings → Privacy & Security → Developer Mode. Turn it on, restart, then confirm with your passcode.'],
       ['Prepare the device tools', 'Keep the Mac online for the first setup. In Wraith, select the iPhone and choose Prepare so Wraith can mount the matching developer support image.'],
-      ['Keep the cable connected', 'Leave the iPhone connected while a location is active. Use Restore real location before unplugging when possible.'],
+      ['Keep the cable connected', 'Leave the iPhone connected while a location is active, or switch to Wi-Fi before unplugging. Otherwise use Restore real location first.'],
     ],
   },
   'windows:ios': {
@@ -114,7 +116,7 @@ const setupGuides = {
 };
 
 let state = { devices: [], savedPlaces: [], recentPlaces: [], runtime: {}, session: null, preferences: {}, busy: false };
-let selectedDeviceId = null;
+let selectedDeviceId = null, selectedAsFallback = false;
 let selectedPlace = null;
 let currentView = 'map';
 let libraryTab = 'places';
@@ -123,7 +125,7 @@ let routeStops = [], routePlan = null;
 let routeLine = null, routeCasing = null, routeDot = null;
 const routeMarkers = [];
 let routeMode = 'drive', realisticMotion = true, routeSpeeds = { drive: 70, bike: 14, walk: 3.2, fly: 520 }, gateMinutes = FLIGHT_GATE_MINUTES.defaultMinutes;
-let wanderRadius = 300, wanderCircle = null;
+let wanderRadius = WANDER_RADIUS_METERS.defaultMeters, wanderCircle = null;
 let preferencesApplied = false, lastRouteId = null, lastLocked = false, draggedStop = null;
 let planPath = null, estimateCache = null, tickCache = null;
 let autoOnboarding = false;
@@ -180,7 +182,7 @@ $('#app').innerHTML = `
           <div class="travel-modes" role="group" aria-label="Travel mode">${Object.entries(MODES).map(([mode, spec]) => `<button data-travel-mode="${mode}" aria-pressed="false">${icon(modeIcons[mode])}<span>${spec.label}</span></button>`).join('')}</div>
           <div class="section-heading"><h2>Stops</h2><button id="clear-route" class="text-button">Clear</button></div>
           <ol id="route-stops" class="route-stops"></ol>
-          <p class="route-tip">Click the map to add a stop, or search or type coordinates and add the pin. Drag stops to reorder or move them.</p>
+          <p class="route-tip">Click the map to add a stop, or choose a search result. For typed coordinates, press Add selected pin. Drag stops to reorder or move them.</p>
           <div id="route-pin-slot"></div>
           <button id="add-route-stop" class="secondary-button">${icon('plus')} Add selected pin</button>
           <div id="route-summary" class="route-summary" hidden></div>
@@ -200,6 +202,7 @@ $('#app').innerHTML = `
           </div>
           <button id="route-play" class="primary-button" disabled>Start route</button>
           <p id="route-hint" class="action-hint">Add a start and destination, in order.</p>
+          <p id="route-drops" class="route-provider"></p>
         </section>
 
         <section id="wander-section" class="panel-section" aria-labelledby="wander-label" hidden>
@@ -209,13 +212,14 @@ $('#app').innerHTML = `
           <p class="route-tip">Click the map, search or type coordinates to set the centre. Wraith walks real footpaths between random spots inside the circle and lingers a little at each.</p>
           <div class="wander-settings">
             <div class="speed-row"><label for="wander-radius">Radius</label><output id="wander-radius-value" for="wander-radius"></output></div>
-            <input id="wander-radius" class="speed-slider" type="range" min="50" max="2000" step="25" value="300" />
+            <input id="wander-radius" class="speed-slider" type="range" min="${WANDER_RADIUS_METERS.min}" max="${WANDER_RADIUS_METERS.max}" step="25" />
             <div class="speed-row"><label for="wander-speed">Walking pace</label><output id="wander-speed-value" for="wander-speed"></output></div>
             <input id="wander-speed" class="speed-slider" type="range" min="1" max="8" step="0.1" />
             <p id="wander-guide" class="settings-note guide-warning" hidden></p>
           </div>
           <button id="wander-start" class="primary-button" disabled>Start wandering</button>
           <p id="wander-hint" class="action-hint">Choose a centre on the map.</p>
+          <p id="wander-drops" class="route-provider"></p>
           <p class="route-provider">Each walk asks the public routing service for a footpath. Without internet, Wraith walks in straight lines inside the circle.</p>
         </section>
 
@@ -235,7 +239,7 @@ $('#app').innerHTML = `
     <main class="map-workspace" aria-label="Location map">
       <div id="map" aria-label="Interactive map. Click to select a location. You can also use the coordinate fields." tabindex="0"></div>
       <div id="map-error" class="map-error" hidden>${icon('help-circle')}<span>Map tiles could not load. Coordinates still work.</span><button id="retry-map" class="text-button">Retry</button></div>
-      <div class="map-controls"><button id="recenter-button" class="map-button" aria-label="Center map" title="Center map">${icon('crosshair')}</button><button id="follow-button" class="map-button" aria-pressed="false" aria-label="Follow phone location" title="Follow phone location">${icon('locate-fixed')}</button><div class="zoom-buttons"><button id="zoom-in" class="map-button" aria-label="Zoom in" title="Zoom in">${icon('plus')}</button><button id="zoom-out" class="map-button" aria-label="Zoom out" title="Zoom out">${icon('minus')}</button></div></div>
+      <div class="map-controls"><button id="recenter-button" class="map-button" aria-label="Centre map" title="Centre map">${icon('crosshair')}</button><button id="follow-button" class="map-button" aria-pressed="false" aria-label="Follow phone location" title="Follow phone location">${icon('locate-fixed')}</button><div class="zoom-buttons"><button id="zoom-in" class="map-button" aria-label="Zoom in" title="Zoom in">${icon('plus')}</button><button id="zoom-out" class="map-button" aria-label="Zoom out" title="Zoom out">${icon('minus')}</button></div></div>
       <div id="session-dock" class="session-dock" hidden>
         <button id="dock-play" class="dock-play" hidden aria-label="Pause route">${icon('pause')}</button>
         <div id="route-telemetry" class="route-telemetry" hidden>
@@ -254,7 +258,7 @@ $('#app').innerHTML = `
 
   <dialog id="setup-dialog" class="sheet-dialog" aria-labelledby="setup-title">
     <div class="sheet-heading"><div><span class="eyebrow">Device setup</span><h2 id="setup-title">Setup guide</h2></div><button class="icon-button" data-close="setup-dialog" aria-label="Close setup guide">${icon('x')}</button></div><p id="setup-intro" class="sheet-intro"></p><div id="setup-content"></div>
-    <div class="setup-note">${icon('cable')}<span>Keep the cable connected while a location is active. Restore real location before unplugging when possible.</span></div><div class="dialog-actions"><button id="change-configuration" class="secondary-button">Change setup</button><button id="setup-scan" class="primary-button inline"><span>Check for my phone</span>${icon('refresh-cw')}</button></div><div id="setup-detection" class="setup-detection" role="status"></div>
+    <div class="setup-note">${icon('cable')}<span>Keep the cable connected while a location is active, or switch to Wi-Fi before unplugging. Otherwise restore real location first.</span></div><div class="dialog-actions"><button id="change-configuration" class="secondary-button">Change setup</button><button id="setup-scan" class="primary-button inline"><span>Check for my phone</span>${icon('refresh-cw')}</button></div><div id="setup-detection" class="setup-detection" role="status"></div>
   </dialog>
 
   <dialog id="wifi-dialog" class="sheet-dialog" aria-labelledby="wifi-title">
@@ -263,11 +267,12 @@ $('#app').innerHTML = `
     <div class="location-modes" role="group" aria-label="Connection method"><button data-connection="usb">USB cable</button><button data-connection="wifi">Wi-Fi</button></div>
     <p id="wifi-status" class="settings-note" role="status"></p>
     <div id="wifi-handoff" class="settings-group" hidden><button id="switch-to-wifi" class="primary-button">Switch to Wi-Fi</button><p class="settings-note">Your current location carries over: the new connection takes over before the old one closes. A running route pauses during the switch and continues once connected.</p><p id="wifi-android-note" class="settings-note" hidden>This enables Android network debugging on port 5555. Use a trusted network; restart the phone to turn it off.</p></div>
+    <div id="leave-checks" class="settings-group" hidden><h3>Before you leave</h3><ul id="leave-list" class="leave-list"></ul></div>
     <details id="wifi-manual"><summary>Manual setup and troubleshooting</summary>
     <label class="field-label" for="wifi-phone">Your phone</label><select id="wifi-phone" class="text-input"><option value="ios">iPhone (iOS 17.4 or later)</option><option value="android">Android (Android 11 or later)</option></select>
     <div id="wifi-ios" class="settings-group">
       <h3>Pair once by cable</h3>
-      <ol class="wifi-steps"><li>Choose USB cable above. Connect and unlock your iPhone, trust this computer and enable Developer Mode. On Windows, install Apple Devices first.</li><li>Select your iPhone in the Phone menu, then choose Switch to Wi-Fi above.</li><li>Choose Wi-Fi above. Wait for the phone to appear, then unplug the cable. You can now set a location or start a route.</li></ol>
+      <ol class="wifi-steps"><li>Choose USB cable above. Connect and unlock your iPhone, trust this computer and enable Developer Mode. On Windows, install Apple Devices first.</li><li>Select your iPhone in the Phone menu, then choose Switch to Wi-Fi above.</li><li>Wait until this panel says Connected over Wi-Fi, then unplug the cable. You can now set a location or start a route.</li></ol>
       <button id="enable-iphone-wifi" class="secondary-button">Enable Wi-Fi for selected iPhone</button>
       <p class="settings-note">If discovery fails, enable “Show this iPhone when on Wi-Fi” in Finder on Mac, or “Show this device when on Wi-Fi” in Apple Devices on Windows, and apply. Unlock the phone and refresh.</p>
     </div>
@@ -284,10 +289,10 @@ $('#app').innerHTML = `
         <p class="settings-note">After pairing, go back to the main Wireless debugging screen and use its IP address and port here. This port is different from the pairing port and may change after reconnecting.</p>
         <button id="wifi-connect-button" type="submit" class="secondary-button">Connect paired phone</button>
       </form>
-      <p class="settings-note">Once connected, close this panel and choose Prepare if needed. Keep Location on and select Appium Settings as the mock location app. Android 8–10 can switch from an authorized USB connection.</p>
+      <p class="settings-note">Once connected, close this panel and choose Prepare if needed. Keep Location on and select Appium Settings as the mock location app. Android 8 to 10 can switch from an authorised USB connection.</p>
     </div>
     </details>
-    <p class="settings-note">Allow Wraith and its device tools through your computer’s local-network and firewall prompts. Guest Wi-Fi, client isolation and some VPNs can stop devices finding each other. Keep Wraith open. Before you turn off Wi-Fi, switch to USB or restore real location.</p>
+    <p class="settings-note">Allow Wraith and its device tools through your computer’s local-network and firewall prompts. Guest Wi-Fi, client isolation and some VPNs can stop devices finding each other. Keep Wraith open. Unless you use Tailscale or Meshnet, switch to USB or restore real location before you turn off Wi-Fi.</p>
     <div class="dialog-actions"><button id="wifi-refresh" class="primary-button inline">Refresh phones</button></div>
   </dialog>
 
@@ -295,18 +300,18 @@ $('#app').innerHTML = `
     <div class="sheet-heading"><div><span class="eyebrow">Wraith</span><h2 id="settings-title">Settings</h2></div><button class="icon-button" data-close="settings-dialog" aria-label="Close settings">${icon('x')}</button></div>
     <div class="settings-group"><h3>Appearance</h3><div class="location-modes" role="group" aria-label="Theme"><button data-theme-choice="system">Match system</button><button data-theme-choice="dark">Dark</button><button data-theme-choice="light">Light</button></div></div>
     <div class="settings-group"><h3>Device setup</h3><div class="configuration-row"><div><strong id="settings-configuration">No setup selected</strong><small>Wraith uses this to show the right connection steps.</small></div><button id="rerun-onboarding" class="secondary-button compact">Change</button></div></div>
-    <div class="settings-group"><h3>Travel guardrails</h3><label class="setting-row"><span><strong>Keep travel believable</strong><small>Keeps each travel mode at speeds that look like that way of travelling, makes each flight wait at least 30 min at the gate, and refuses jumps of more than 1 km from where your phone is. Turn off to set any speed or place at once.</small></span><input id="guardrails-preference" type="checkbox" class="switch" /></label></div>
-    <div class="settings-group"><h3>Natural drift</h3><div class="location-modes" role="group" aria-label="Natural drift"><button data-drift-choice="off">Off</button><button data-drift-choice="subtle">Subtle</button><button data-drift-choice="normal">Normal</button></div><p class="settings-note">A held place moves a few metres, like real GPS on a phone that isn't moving: about 2–3 m when subtle, about 5 m when normal.</p></div>
+    <div class="settings-group"><h3>Travel guardrails</h3><label class="setting-row"><span><strong>Keep travel believable</strong><small>Keeps walks, drives and flights at speeds that look like that way of travelling, makes each flight wait at least 30 min at the gate, and refuses jumps of more than 1 km from where your phone is. Turn off to set any speed or place at once.</small></span><input id="guardrails-preference" type="checkbox" class="switch" /></label></div>
+    <div class="settings-group"><h3>Natural drift</h3><div class="location-modes" role="group" aria-label="Natural drift"><button data-drift-choice="off">Off</button><button data-drift-choice="subtle">Subtle</button><button data-drift-choice="normal">Normal</button></div><p class="settings-note">A held place moves a few metres, like real GPS on a phone that isn't moving: about 2 to 3 m when subtle, about 5 m when normal.</p></div>
     <div class="settings-group"><h3>Notifications</h3>
       <label class="setting-row"><span><strong>Desktop notifications</strong><small>Shown when Wraith isn't the active window.</small></span><input type="checkbox" class="switch" data-notify="enabled" /></label>
       <div class="notify-events">
         <label class="setting-row"><span><strong>Route arrived</strong></span><input type="checkbox" class="switch" data-notify="arrived" /></label>
-        <label class="setting-row"><span><strong>Phone needs attention</strong><small>Disconnected, or the location couldn't be confirmed.</small></span><input type="checkbox" class="switch" data-notify="attention" /></label>
+        <label class="setting-row"><span><strong>Phone needs attention</strong><small>Disconnected, unreliable, or the computer went on battery.</small></span><input type="checkbox" class="switch" data-notify="attention" /></label>
         <label class="setting-row"><span><strong>Route paused itself</strong><small>Updates fell behind or the connection was slow.</small></span><input type="checkbox" class="switch" data-notify="autoPaused" /></label>
         <label class="setting-row"><span><strong>Phone reconnected</strong></span><input type="checkbox" class="switch" data-notify="reconnected" /></label>
       </div>
     </div>
-    <div class="settings-group"><h3>Location sessions</h3><label class="setting-row"><span><strong>Restore on quit</strong><small>Wraith tries to stop location simulation before it closes. Keep the phone connected.</small></span><input id="restore-preference" type="checkbox" class="switch" /></label></div>
+    <div class="settings-group"><h3>Location sessions</h3><label class="setting-row"><span><strong>Continue routes by themselves</strong><small>After a lost connection, sleep or slow updates, a route continues from where it stopped once your phone answers steadily. After 10 minutes it waits for you to press Resume.</small></span><input id="auto-resume-preference" type="checkbox" class="switch" /></label><label class="setting-row"><span><strong>Restore on quit</strong><small>Wraith tries to stop location simulation before it closes. Keep the phone connected.</small></span><input id="restore-preference" type="checkbox" class="switch" /></label></div>
     <form id="tailscale-form" class="settings-group" novalidate><h3>Phone over Tailscale or Nord Meshnet (experimental)</h3><p class="settings-note keys-intro">For Wi-Fi that keeps devices apart. Use one of them on both devices, signed in to the same account or tailnet, and turn the other off.</p><label class="field-label" for="tailscale-phone">Your phone</label><select id="tailscale-phone" class="text-input"><option value="ios">iPhone</option><option value="android">Android</option></select><p id="tailscale-note" class="settings-note"></p><label class="field-label" for="tailscale-address">Phone's Tailscale or Meshnet address</label><input id="tailscale-address" class="text-input" type="text" autocomplete="off" spellcheck="false" maxlength="45" placeholder="100.64.0.2" /><p id="tailscale-status" class="settings-note"></p><div class="button-row"><button id="tailscale-save" type="submit" class="secondary-button compact">Save address</button><button id="tailscale-clear" type="button" class="text-button">Clear</button></div></form>
     <div class="settings-group"><h3>Device tools</h3><div id="runtime-status"></div><button id="install-runtime" class="secondary-button">${icon('download')} Prepare device tools</button><p class="settings-note">First-time preparation may need an internet connection.</p></div>
     <form id="provider-form" class="settings-group"><h3>Place search</h3><label class="field-label" for="provider-url">Photon-compatible endpoint</label><input id="provider-url" class="text-input" type="url" required placeholder="https://photon.komoot.io/api/" /><p class="settings-note">Search runs only when you submit. Map tiles come from OpenStreetMap. With a Geoapify key, search uses Geoapify and falls back to this endpoint.</p><div class="button-row"><button type="submit" class="secondary-button compact">Save endpoint</button><button id="reset-provider" type="button" class="text-button">Reset</button></div></form>
@@ -385,6 +390,7 @@ function acceptState(next) {
     if (typeof state.preferences.realisticMotion === 'boolean') realisticMotion = state.preferences.realisticMotion;
     routeSpeeds = { ...routeSpeeds, ...state.preferences.routeSpeeds };
     gateMinutes = clampGateMinutes(state.preferences.gateMinutes);
+    if (Number.isFinite(state.preferences.wanderRadius)) wanderRadius = state.preferences.wanderRadius;
   }
   applyTheme();
   syncMapCredits();
@@ -396,11 +402,18 @@ function acceptState(next) {
     if (typeof state.route.realistic === 'boolean') realisticMotion = state.route.realistic;
     if (Number.isFinite(state.route.topSpeedMph)) routeSpeeds[routeMode] = state.route.topSpeedMph;
     if (Number.isFinite(state.route.gateMinutes)) gateMinutes = state.route.gateMinutes;
+    if (Number.isFinite(state.route.radiusMeters)) wanderRadius = state.route.radiusMeters;
   }
   lastRouteId = routeId;
   // Stop markers become draggable again when a route arrives or is restored.
   if (routeLocked() !== lastLocked) { lastLocked = routeLocked(); drawRoute(); }
-  if (!state.devices.some((device) => device.id === selectedDeviceId)) selectedDeviceId = state.devices.find((device) => device.id === state.session?.deviceId)?.id || state.devices[0]?.id || state.session?.deviceId || null;
+  const sessionPhone = state.devices.find((device) => device.id === state.session?.deviceId);
+  // After a drop, go back to the phone that holds the location, unless the user picked another.
+  if (selectedAsFallback && sessionPhone) { selectedDeviceId = sessionPhone.id; selectedAsFallback = false; }
+  if (!state.devices.some((device) => device.id === selectedDeviceId)) {
+    selectedDeviceId = sessionPhone?.id || state.devices[0]?.id || state.session?.deviceId || null;
+    selectedAsFallback = Boolean(state.session) && !sessionPhone;
+  }
   setupPlatform = state.preferences.phonePlatform || state.devices.find((device) => device.id === selectedDeviceId)?.platform || setupPlatform;
   render();
   // Restore the preview pin for a fixed session; a route's moving point is not a place to keep.
@@ -466,10 +479,11 @@ function renderDevices() {
   const live = session?.status === 'active';
   const attention = ['unknown', 'error', 'waiting'].includes(session?.status);
   $('#phone-chip').classList.toggle('connected', Boolean(device && device.state !== 'offline'));
-  $('#phone-chip').classList.toggle('live', live);
-  $('#phone-chip').classList.toggle('attention', attention || Boolean(device && device.state !== 'ready' && device.state !== 'offline'));
+  const unsteady = state.health?.status === 'unsteady';
+  $('#phone-chip').classList.toggle('live', live && !unsteady);
+  $('#phone-chip').classList.toggle('attention', attention || unsteady || Boolean(device && device.state !== 'ready' && device.state !== 'offline'));
   $('#phone-chip-name').textContent = device ? device.name || platformName(device.platform) : session ? session.deviceName || 'Your phone' : 'No phone';
-  $('#phone-chip-detail').textContent = !device ? (state.preferences.connection === 'wifi' ? 'Pair over Wi-Fi' : 'Connect by USB') : `${device.connection === 'wifi' ? 'Wi-Fi' : 'USB'}, ${live ? 'live' : deviceStatusText(device).toLowerCase()}`;
+  $('#phone-chip-detail').textContent = !device ? (state.preferences.connection === 'wifi' ? 'Pair over Wi-Fi' : 'Connect by USB') : `${device.connection === 'wifi' ? 'Wi-Fi' : 'USB'}, ${unsteady ? 'unreliable' : live ? 'live' : deviceStatusText(device).toLowerCase()}`;
   $('#scan-button').disabled = pending || state.busy;
   $('#scan-button').classList.toggle('spinning', pending);
   $('#connection-options').textContent = `Connection: ${(state.preferences.connection || 'usb') === 'wifi' ? 'Wi-Fi' : 'USB'}. Change`;
@@ -481,7 +495,7 @@ function renderDevices() {
     return;
   }
   setContent('#device-area', `<div class="device-card ${device.state === 'ready' ? 'ready' : ''}"><div class="device-card-top">${icon('smartphone')}<div class="device-select-wrap"><label class="sr-only" for="device-select">Connected phone</label><select id="device-select">${state.devices.map((phone) => `<option value="${esc(phone.id)}" ${phone.id === selectedDeviceId ? 'selected' : ''}>${esc(phone.name || platformName(phone.platform))}</option>`).join('')}</select><span>${esc(platformName(device.platform))}${device.osVersion ? ` ${esc(device.osVersion)}` : ''} over ${device.connection === 'wifi' ? 'Wi-Fi' : 'USB'}</span></div>${icon('chevron-down')}</div><div class="device-card-state"><span class="status-dot"></span><span>${deviceStatusText(device)}</span>${device.state === 'ready' ? icon('check') : `<button id="prepare-device" class="text-button" ${pending ? 'disabled' : ''}>${device.state === 'setup-required' ? 'Prepare' : 'Help'} ${icon('arrow-right')}</button>`}</div></div>${device.detail ? `<p class="device-detail">${esc(device.detail)}</p>` : ''}`);
-  $('#device-select').onchange = (event) => { selectedDeviceId = event.target.value; render(); };
+  $('#device-select').onchange = (event) => { selectedDeviceId = event.target.value; selectedAsFallback = false; render(); };
   $('#device-select').onblur = () => { renderDevices(); paintIcons(); };
   if ($('#prepare-device')) $('#prepare-device').onclick = () => {
     if (device.state === 'setup-required') runOperation(() => api.prepareDevice(selectedDeviceId));
@@ -536,12 +550,18 @@ const speedText = mph => `${mph < 10 ? mph.toFixed(1).replace(/\.0$/, '') : Math
 const routeLocked = () => Boolean(state.route && state.session && state.route.status !== 'completed');
 // A held phone that lands somewhere far away in one step looks like a jump, not travel.
 const guarded = () => state.preferences?.travelGuardrails !== false;
-function jumpWarning(latitude, longitude) {
+// Where a planned flight parks at a stop, such as "SMF gate B14, Terminal B". Null without an airport map.
+function flightStop(index) {
+  const flights = routePlan?.profile?.flights;
+  const end = flights?.[index]?.departure ?? flights?.[index - 1]?.arrival;
+  return end ? [end.gate ? `${end.airport} gate ${end.gate}` : end.airport, end.terminal].filter(Boolean).join(', ') : null;
+}
+function jumpWarning(latitude, longitude, advice = 'Choose New route from here to travel there') {
   const session = state.session;
   if (session?.status !== 'active' || !Number.isFinite(session.latitude) || !Number.isFinite(latitude)) return null;
   const meters = distanceBetween([session.longitude, session.latitude], [longitude, latitude]);
   if (meters <= JUMP_WARN_METERS) return null;
-  return guarded() ? `This jumps your phone ${miles(meters)} at once, so Travel guardrails will refuse it. Choose New route from here to travel there.` : `This jumps your phone ${miles(meters)} at once. Apps that check how you travel may notice.`;
+  return guarded() ? `This jumps your phone ${miles(meters)} at once, so Keep travel believable will refuse it. ${advice}.` : `This jumps your phone ${miles(meters)} at once. Apps that check how you travel may notice.`;
 }
 function setHint(selector, text, warning = false) {
   $(selector).textContent = text;
@@ -604,7 +624,8 @@ function drawRoute() {
   }
   const editable = !routeLocked();
   routeStops.forEach((stop, index) => {
-    const latlng = index === 0 && routePlan ? [...routePlan.coordinates[0]].reverse() : index === routeStops.length - 1 && routePlan ? [...routePlan.coordinates.at(-1)].reverse() : [stop.latitude, stop.longitude];
+    const parked = flightStop(index) && routePlan.coordinates[routePlan.profile.legs[index]];
+    const latlng = parked ? [parked[1], parked[0]] : index === 0 && routePlan ? [...routePlan.coordinates[0]].reverse() : index === routeStops.length - 1 && routePlan ? [...routePlan.coordinates.at(-1)].reverse() : [stop.latitude, stop.longitude];
     const last = index === routeStops.length - 1 && routeStops.length > 1;
     const stopMarker = L.marker(latlng, { interactive: editable, draggable: editable, keyboard: false, title: editable ? `Stop ${index + 1}. Drag to move.` : `Stop ${index + 1}`, icon: L.divIcon({ className: `route-stop-marker${editable ? ' editable' : ''}${last ? ' destination' : ''}`, html: `<span>${index + 1}</span>`, iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(map);
     stopMarker.on('dragend', () => {
@@ -632,7 +653,7 @@ function renderSavedRoutes(busy) {
 function showLoadedRoute(route) {
   setRoutePlan(route);
   routeStops = route.waypoints.map(stop => ({ ...stop }));
-  if (MODES[route.mode] && route.provider !== 'gpx') routeMode = route.mode;
+  if (MODES[route.mode]) routeMode = route.mode;
   locationMode = 'route';
   drawRoute(); render(); fitRoute();
 }
@@ -646,9 +667,9 @@ function renderMotionSettings(busy) {
   $('#speed-value').textContent = speedText(Number(slider.value));
   $('#speed-label').textContent = mode === 'fly' && realisticMotion ? 'Cruise speed' : realisticMotion ? 'Top speed' : 'Speed';
   $('#realistic-note').textContent = mode === 'fly' ? 'Gate wait, taxi, takeoff, climb, descent, landing and GPS drift.' : 'Speed limits, corners, traffic lights and GPS drift.';
-  $('#route-provider').textContent = mode === 'fly' ? 'Flights are planned on this computer as the shortest path over the globe between stops. Nothing is sent online.' : 'Planning sends your stops to the public Valhalla service (FOSSGIS), or OSRM if it is unavailable. Roads by OpenStreetMap.';
-  $('#speed-note').textContent = !realisticMotion ? 'Moves at exactly this speed along the path.' : mode === 'fly' ? 'Each flight waits at the gate, then taxis, takes off and cruises near this ground speed before landing.' : mode === 'drive' ? 'Drives about 5 mph over posted limits, never faster than this.' : `${spec.verb} pace varies a little below this speed.`;
-  const warning = guarded() ? (mode === 'fly' && !realisticMotion ? 'Travel guardrails need Realistic motion for flights.' : null) : mode === 'fly' && !realisticMotion ? 'Without realistic motion there is no gate wait, takeoff or landing, so the trip may not look like a flight.' : guideWarning(mode, Number(slider.value));
+  $('#route-provider').textContent = mode === 'fly' ? 'Flights are planned on this computer, from gate to gate where Wraith has an airport map. Drop a stop on a terminal to use a gate near it. Airport maps by OpenStreetMap. Nothing is sent online.' : 'Planning sends your stops to the public Valhalla service (FOSSGIS), or OSRM if it is unavailable. Roads by OpenStreetMap.';
+  $('#speed-note').textContent = !realisticMotion ? 'Moves at exactly this speed along the path.' : mode === 'fly' ? 'Each flight waits at the gate, then taxis, takes off and cruises near this ground speed before landing.' : routePlan?.provider === 'gpx' && routePlan.profile?.spans?.length ? 'Follows the speeds recorded in this track, never faster than this.' : mode === 'drive' ? 'Drives near posted limits, slower on streets with many lights, never faster than this.' : `${spec.verb} pace varies a little below this speed.`;
+  const warning = guarded() ? (mode === 'fly' && !realisticMotion ? 'Flights need Realistic motion while Keep travel believable is on.' : null) : mode === 'fly' && !realisticMotion ? 'Without realistic motion there is no gate wait, takeoff or landing, so the trip may not look like a flight.' : guideWarning(mode, Number(slider.value));
   $('#speed-guide').hidden = !warning; $('#speed-guide').textContent = warning || '';
   $('#gate-settings').hidden = !(mode === 'fly' && realisticMotion);
   $('#gate-slider').min = guarded() ? FLIGHT_GATE_MINUTES.guardedMin : FLIGHT_GATE_MINUTES.min;
@@ -658,6 +679,13 @@ function renderMotionSettings(busy) {
   $('#gate-slider').disabled = busy || routeLocked();
   if (document.activeElement !== $('#realistic-toggle')) $('#realistic-toggle').checked = realisticMotion;
   $('#realistic-toggle').disabled = slider.disabled = busy && !routeLocked() && state.route?.status !== 'completed';
+}
+// One line per flight with its runways, and a note where Wraith has no airport map.
+function runwaySummary() {
+  return (routePlan.profile?.flights ?? []).map(({ departure, arrival }, i) => {
+    const runway = (end, stop) => end ? `${end.runway ? `runway ${end.runway}` : 'the runway'} at ${end.airport}` : `stop ${stop} (no airport map there, so taxiing is a straight line)`;
+    return `<p>${icon('plane')} ${esc(`Takes off from ${runway(departure, i + 1)} and lands ${arrival ? 'on' : 'at'} ${runway(arrival, i + 2)}.`)}</p>`;
+  }).join('');
 }
 function signalTicks() {
   if (!routePlan?.profile?.signals || !planPath) return [];
@@ -698,7 +726,7 @@ function renderRoute() {
   $('#plan-route').disabled = routeStops.length < 2 || locked || busy;
   $('#plan-route').hidden = Boolean(routePlan);
   $('#clear-route').disabled = !routeStops.length || locked || busy;
-  setContent('#route-stops', routeStops.length ? routeStops.map((stop, i) => `<li draggable="${!locked && !busy}" data-stop="${i}" tabindex="${locked ? -1 : 0}" aria-label="Stop ${i + 1}: ${esc(stop.label)}. Alt plus arrow keys reorder.">${locked ? '' : `<span class="route-stop-grip" aria-hidden="true">${icon('grip-vertical')}</span>`}<span class="route-stop-number">${i + 1}</span><div><strong>${esc(stop.label)}</strong><small>${i === 0 ? 'Start' : i === routeStops.length - 1 ? 'Destination' : 'Via'}</small></div><button class="icon-button" data-remove-stop="${i}" aria-label="Remove stop ${i + 1}" ${locked || busy ? 'disabled' : ''}>${icon('x')}</button></li>`).join('') : '<li class="route-stops-empty">No stops yet</li>');
+  setContent('#route-stops', routeStops.length ? routeStops.map((stop, i) => `<li draggable="${!locked && !busy}" data-stop="${i}" tabindex="${locked ? -1 : 0}" aria-label="Stop ${i + 1}: ${esc(stop.label)}. Alt plus arrow keys reorder.">${locked ? '' : `<span class="route-stop-grip" aria-hidden="true">${icon('grip-vertical')}</span>`}<span class="route-stop-number">${i + 1}</span><div><strong>${esc(stop.label)}</strong><small>${i === 0 ? 'Start' : i === routeStops.length - 1 ? 'Destination' : 'Via'}${flightStop(i) ? `, ${esc(flightStop(i))}` : ''}</small></div><button class="icon-button" data-remove-stop="${i}" aria-label="Remove stop ${i + 1}" ${locked || busy ? 'disabled' : ''}>${icon('x')}</button></li>`).join('') : '<li class="route-stops-empty">No stops yet</li>');
   document.querySelectorAll('[data-remove-stop]').forEach(button => { button.onclick = () => { routeStops.splice(Number(button.dataset.removeStop), 1); stopsChanged(); }; });
   document.querySelectorAll('#route-stops li[data-stop]').forEach(item => {
     const index = Number(item.dataset.stop);
@@ -719,23 +747,27 @@ function renderRoute() {
   if (routePlan) {
     const signals = routePlan.profile?.signals?.length;
     const flights = routePlan.waypoints.length - 1;
-    const source = routePlan.provider === 'gpx' ? 'Recorded GPX track' : routePlan.provider === 'flight' ? `${flights} flight${flights === 1 ? '' : 's'}, shortest path over the globe` : `${MODES[mode].label} route via ${routePlan.provider === 'osrm' ? 'OSRM' : 'Valhalla'}`;
+    const source = routePlan.provider === 'gpx' ? 'Recorded GPX track' : routePlan.provider === 'flight' ? `${flights} flight${flights === 1 ? '' : 's'}` : `${MODES[mode].label} route via ${routePlan.provider === 'osrm' ? 'OSRM' : 'Valhalla'}`;
     const estimate = routeEstimate();
     const gateTime = estimate?.gateSeconds ? Math.ceil(estimate.gateSeconds / 60) * 60 : 0;
     // Flights split off the gate wait, so the rest compares with an airline schedule.
     const waits = gateTime ? `${routeTime(gateTime)} at the gate, then ${routeTime(Math.ceil(estimate.seconds / 60) * 60 - gateTime)} of taxi and flight${flights > 1 ? ', over all flights' : ''}`
-      : estimate?.waitSeconds > 0 ? `Includes about ${routeTime(estimate.waitSeconds)} waiting at lights and crossings` : '';
-    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate.seconds)}`}</span></div><p>${icon(modeIcons[mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>${waits ? `<p>${icon('clock')} ${waits}</p>` : ''}`);
+      : estimate?.waitSeconds > 0 ? `Includes about ${routeTime(estimate.waitSeconds)} waiting at lights and junctions` : '';
+    setContent('#route-summary', `<div class="route-summary-main"><strong>${miles(routePlan.distanceMeters)}</strong><span>${estimate == null ? '' : `about ${routeTime(estimate.seconds)}`}</span></div><p>${icon(modeIcons[mode])} ${source}${signals != null ? `, ${signals} traffic light${signals === 1 ? '' : 's'}` : ''}</p>${waits ? `<p>${icon('clock')} ${waits}</p>` : ''}${runwaySummary()}`);
   }
   renderMotionSettings(busy);
   const device = state.devices.find(d => d.id === selectedDeviceId);
   const otherSession = state.session && state.session.deviceId !== selectedDeviceId;
   const running = route?.status === 'running', paused = route?.status === 'paused';
-  $('#route-play').disabled = busy || (locked ? !running && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : !routePlan || device?.state !== 'ready' || Boolean(otherSession));
-  $('#route-play').textContent = busy ? 'Working…' : running && locked ? 'Pause route' : paused && locked ? 'Resume route' : 'Start route';
+  const waiting = paused && locked && route.autoResume;
+  $('#route-play').disabled = busy || (locked ? !running && !waiting && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : !routePlan || device?.state !== 'ready' || Boolean(otherSession));
+  $('#route-play').textContent = busy ? 'Working…' : running && locked ? 'Pause route' : waiting ? 'Stay paused' : paused && locked ? 'Resume route' : 'Start route';
   const completed = route?.status === 'completed' && active;
-  const routeJump = !locked && routePlan && device ? jumpWarning(routePlan.coordinates[0][1], routePlan.coordinates[0][0]) : null;
-  const routeHint = locked ? route.message : otherSession ? 'Restore the current session before switching phones.' : completed && routePlan?.id === route.id ? route.message : !routePlan ? routeStops.length < 2 ? 'Add a start and destination, then plan the route.' : 'Plan the route to see the path and travel time.' : !device ? 'Connect a phone to start. The route is ready.' : 'Start moves your phone to the first stop, then follows the path.';
+  const routeJump = !locked && routePlan && device ? jumpWarning(routePlan.coordinates[0][1], routePlan.coordinates[0][0], flightStop(0) ? `Drive or walk to ${flightStop(0)} first` : undefined) : null;
+  const routeHint = locked ? route.message : otherSession ? 'Restore the current session before switching phones.' : completed && routePlan?.id === route.id ? route.message : !routePlan ? routeStops.length < 2 ? 'Add a start and destination, then plan the route.' : 'Plan the route to see the path and travel time.' : !device ? 'Connect a phone to start. The route is ready.' : `Start moves your phone to ${flightStop(0) ? 'the gate' : 'the first stop'}, then follows the path.`;
+  $('#route-drops').textContent = $('#wander-drops').textContent = state.preferences.autoResume === false
+    ? 'If your phone drops off Wi-Fi, it stays at the last point Wraith sent or returns to its real location. Press Resume once it reconnects.'
+    : 'Short Wi-Fi drops are fine: the trip waits, then continues from the same point, so it arrives a little later. After 10 minutes, press Resume.';
   const showJump = routeJump && !otherSession && !(completed && routePlan?.id === route.id);
   setHint('#route-hint', showJump ? routeJump : routeHint, Boolean(showJump));
   renderSavedRoutes(busy);
@@ -767,8 +799,8 @@ function renderWander(busy, lockedMode) {
   const device = state.devices.find(d => d.id === selectedDeviceId);
   const otherSession = state.session && state.session.deviceId !== selectedDeviceId;
   const running = route?.status === 'running', paused = route?.status === 'paused';
-  $('#wander-start').disabled = busy || (wandering ? !running && !paused : Boolean(lockedMode) || !selectedPlace || device?.state !== 'ready' || Boolean(otherSession));
-  $('#wander-start').textContent = busy ? 'Working…' : wandering && running ? 'Pause wandering' : wandering && paused ? 'Resume wandering' : 'Start wandering';
+  $('#wander-start').disabled = busy || (wandering ? !running && !route.autoResume && (!paused || !device || otherSession || !['ready', 'setup-required'].includes(device.state)) : Boolean(lockedMode) || !selectedPlace || device?.state !== 'ready' || Boolean(otherSession));
+  $('#wander-start').textContent = busy ? 'Working…' : wandering && running ? 'Pause wandering' : wandering && route.autoResume ? 'Stay paused' : wandering && paused ? 'Resume wandering' : 'Start wandering';
   $('#wander-hint').textContent = wandering ? route.message : otherSession ? 'Restore the current session before switching phones.' : !selectedPlace ? 'Choose a centre on the map.' : !device ? 'Connect a phone to start.' : jumpWarning(selectedPlace.latitude, selectedPlace.longitude) || 'Start moves your phone to the centre, then begins walking.';
   $('#wander-hint').classList.toggle('guide-warning', $('#wander-hint').textContent.startsWith('This jumps'));
 }
@@ -787,15 +819,17 @@ function renderDock() {
   const running = route?.status === 'running', paused = route?.status === 'paused';
   $('#dock-play').hidden = !telemetry || !locked || !(running || paused);
   $('#dock-play').disabled = $('#route-play').disabled;
-  $('#dock-play').setAttribute('aria-label', running ? 'Pause route' : 'Resume route');
-  setContent('#dock-play', icon(running ? 'pause' : 'play'));
+  const trip = route?.kind === 'wander' ? 'wandering' : 'route';
+  $('#dock-play').setAttribute('aria-label', running ? `Pause ${trip}` : route?.autoResume ? 'Stay paused' : `Resume ${trip}`);
+  setContent('#dock-play', icon(running || route?.autoResume ? 'pause' : 'play'));
   // Travelling from where the phone is now avoids a jump; offer it whenever a place is held.
   $('#route-from-here').hidden = !(session.status === 'active' && !routeLocked());
   $('#route-from-here').disabled = busy;
+  const pausedLabel = route?.autoResume ? 'Paused, continues by itself' : 'Paused';
   if (telemetry) {
     const progress = route.distanceMeters ? Math.min(1, (route.traveledMeters || 0) / route.distanceMeters) : 0;
     const realistic = route.realistic;
-    const mph = route.status === 'completed' ? 0 : realistic ? route.speedMph || 0 : route.status === 'running' ? route.topSpeedMph ?? 45 : 0;
+    const mph = route.status !== 'running' ? 0 : realistic ? route.speedMph || 0 : route.topSpeedMph ?? 45;
     $('#speed-now').textContent = mph < 10 ? mph.toFixed(0) : Math.round(mph);
     $('#speed-limit').hidden = !(realistic && route.limitMph && route.mode === 'drive');
     if (route.limitMph) $('#speed-limit').textContent = `Limit ${route.limitPosted ? '' : '~'}${Math.round(route.limitMph)}`;
@@ -808,7 +842,7 @@ function renderDock() {
       $('#timeline-head').style.left = `${walking ? progress * 100 : 0}%`;
       $('#timeline-start').textContent = 'Wander';
       $('#timeline-end').textContent = `${route.spotsVisited} spot${route.spotsVisited === 1 ? '' : 's'} visited`;
-      $('#timeline-state').textContent = route.status === 'paused' ? 'Paused' : route.status === 'starting' ? 'Starting…' : walking ? 'Walking to a spot' : 'Lingering';
+      $('#timeline-state').textContent = route.status === 'paused' ? pausedLabel : route.status === 'starting' ? 'Starting…' : walking ? 'Walking to a spot' : 'Lingering';
       setContent('#timeline-ticks', '');
       $('#eta-time').textContent = miles(route.walkedMeters + (walking ? route.traveledMeters || 0 : 0));
       $('#eta-distance').textContent = 'walked';
@@ -817,7 +851,7 @@ function renderDock() {
       const stops = shown ? routeStops : [];
       $('#timeline-start').textContent = stops[0]?.label || 'Start';
       $('#timeline-end').textContent = stops.at(-1)?.label || 'Destination';
-      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? 'Paused' : route.status === 'starting' ? 'Starting…' : route.mode === 'fly' ? `${FLIGHT_PHASES[route.flightPhase] || 'Flying'}${route.waiting && route.waitSeconds > 0 ? `, ${routeTime(route.waitSeconds)} left` : ''}` : route.waiting ? 'Waiting at a light' : MODES[route.mode]?.verb || 'Moving';
+      $('#timeline-state').textContent = route.status === 'completed' ? 'Arrived' : route.status === 'paused' ? pausedLabel : route.status === 'starting' ? 'Starting…' : route.mode === 'fly' ? `${FLIGHT_PHASES[route.flightPhase] || 'Flying'}${route.waiting && route.waitSeconds > 0 ? `, ${routeTime(route.waitSeconds)} left` : ''}` : route.waiting ? 'Waiting at a junction' : MODES[route.mode]?.verb || 'Moving';
       setContent('#timeline-ticks', (shown ? signalTicks() : []).map(at => `<i class="timeline-tick${at <= progress ? ' passed' : ''}" style="left:${(at * 100).toFixed(2)}%"></i>`).join(''));
       $('#eta-time').textContent = route.status === 'completed' ? 'Arrived' : `${routeTime(route.remainingSeconds || 0)}`;
       $('#eta-distance').textContent = route.status === 'completed' ? miles(route.distanceMeters) : `${miles(Math.max(0, route.distanceMeters - (route.traveledMeters || 0)))} left`;
@@ -858,9 +892,10 @@ function renderSession() {
   const refreshText = hasRefresh ? `<small id="session-refresh" class="session-refresh" aria-live="off"><span>${confirmationLabel}: <time datetime="${esc(refreshDate.toISOString())}">${esc(refreshDate.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }))}</time>${refreshCount === null ? '' : `. ${commandAck ? 'Updates acknowledged' : 'Refreshes'}: ${refreshCount}`}</span><span>${confirmationScope}</span></small>` : '';
   const recovering = ['waiting', 'unknown', 'error'].includes(session.status);
   const recoveryText = recovering ? `<span class="session-recovery">${session.autoReconnect ? 'Wraith will retry this phone automatically. Restore cancels retry.' : 'Reconnect this phone, then retry or restore.'}</span>` : '';
+  const healthText = state.health?.status === 'unsteady' ? `<span class="session-recovery">${esc(healthSummary(state.health))}</span>` : '';
   const statusIcon = session.status === 'reconnecting' ? 'refresh-cw' : recovering ? 'help-circle' : 'map-pin';
   const title = state.route?.kind === 'wander' && session.status === 'active' ? (state.route.status === 'paused' ? 'Wandering paused' : 'Wandering') : state.route && session.status === 'active' ? ({ running: 'Following route', paused: 'Route paused', completed: 'Arrived', starting: 'Starting route…' }[state.route.status]) : labels[session.status] || 'Session needs attention';
-  setContent('#session-status', `<span class="session-status-icon">${icon(statusIcon, session.status === 'reconnecting' ? 'spin' : '')}</span><div><strong>${title}</strong><span>${esc(state.route?.message || session.message || session.label || 'Keep your phone connected.')}</span>${recoveryText}${refreshText}</div>${session.status === 'active' ? '<span class="live-tag"><span></span>Live</span>' : ''}`);
+  setContent('#session-status', `<span class="session-status-icon">${icon(statusIcon, session.status === 'reconnecting' ? 'spin' : '')}</span><div><strong>${title}</strong><span>${esc(state.route?.message || session.message || session.label || 'Keep your phone connected.')}</span>${recoveryText}${healthText}${refreshText}</div>${session.status === 'active' ? '<span class="live-tag"><span></span>Live</span>' : ''}`);
 }
 
 const savedTailscale = () => state.preferences[$('#tailscale-phone').value === 'android' ? 'androidTailscale' : 'tailscale'];
@@ -872,6 +907,7 @@ function renderRuntime() {
   $('#install-runtime').disabled = pending || state.busy || isPreview;
   setContent('#install-runtime', `${icon(pending ? 'loader-circle' : 'download', pending ? 'spin' : '')} ${pending ? 'Preparing…' : isPreview ? 'Available in the desktop app' : 'Prepare device tools'}`);
   if (document.activeElement !== $('#restore-preference')) $('#restore-preference').checked = state.preferences.restoreOnQuit !== false;
+  if (document.activeElement !== $('#auto-resume-preference')) $('#auto-resume-preference').checked = state.preferences.autoResume !== false;
   if (document.activeElement !== $('#guardrails-preference')) $('#guardrails-preference').checked = guarded();
   const tailscalePhone = $('#tailscale-phone').value, tailscale = savedTailscale();
   $('#tailscale-note').innerHTML = tailscalePhone === 'ios' ? 'The iPhone must be on Wi-Fi to connect; it can\'t start on cellular. For Nord, turn on Meshnet on both devices. This computer doesn\'t need the VPN connected. Turn off <strong>Post-quantum encryption</strong>, <strong>Stay invisible on LAN</strong> and <strong>VPN bypass prevention</strong> in the iPhone\'s NordVPN app.' : 'Not tested on a real Android phone yet, over Tailscale or Meshnet. Switching turns on network debugging on port 5555; restart the phone to turn it off.';
@@ -932,7 +968,7 @@ function renderOnboarding() {
   } else {
     const guide = guideFor(detectedHost, surveyPhone);
     const matching = state.devices.filter((device) => device.platform === surveyPhone && device.state !== 'offline');
-    setContent('#onboarding-content', `<button id="onboarding-back" class="back-button">${icon('chevron-left')} Back</button><div class="onboarding-copy guide-copy"><span class="configuration-pill">${guide.title}</span><h1 id="onboarding-title">Prepare your ${platformName(surveyPhone)}.</h1><p>${guide.intro} Tick each step as you finish it.</p></div><div class="onboarding-checklist">${guide.steps.map(([title, body], index) => `<label class="checklist-row"><input type="checkbox" data-onboarding-check="${index}" ${onboardingChecks.has(index) ? 'checked' : ''}/><span class="check-control">${icon('check')}</span><span><strong>${title}</strong><small>${body}</small></span></label>`).join('')}</div><div id="onboarding-detection" class="onboarding-detection ${matching.length ? 'connected' : ''}">${matching.length ? `${icon('check')} ${platformName(surveyPhone)} detected over USB.` : `${icon('cable')} ${isPreview ? 'USB detection is available in the desktop app.' : 'Connect your phone when you’re ready.'}`}</div><div class="onboarding-actions"><button id="onboarding-scan" class="secondary-button" ${pending || state.busy ? 'disabled' : ''}>${icon(pending ? 'loader-circle' : 'refresh-cw', pending ? 'spin' : '')} Check connection</button><button id="onboarding-finish" class="primary-button inline" ${pending ? 'disabled' : ''}><span>Continue to map</span>${icon('arrow-right')}</button></div>`);
+    setContent('#onboarding-content', `<button id="onboarding-back" class="back-button">${icon('chevron-left')} Back</button><div class="onboarding-copy guide-copy"><span class="configuration-pill">${guide.title}</span><h1 id="onboarding-title">Prepare your ${platformName(surveyPhone)}.</h1><p>${guide.intro} Tick each step as you finish it.</p></div><div class="onboarding-checklist">${guide.steps.map(([title, body], index) => `<label class="checklist-row"><input type="checkbox" data-onboarding-check="${index}" ${onboardingChecks.has(index) ? 'checked' : ''}/><span class="check-control">${icon('check')}</span><span><strong>${title}</strong><small>${body}</small></span></label>`).join('')}</div><div id="onboarding-detection" class="onboarding-detection ${matching.length ? 'connected' : ''}">${matching.length ? `${icon('check')} ${platformName(surveyPhone)} detected over ${matching[0].connection === 'wifi' ? 'Wi-Fi' : 'USB'}.` : `${icon('cable')} ${isPreview ? 'USB detection is available in the desktop app.' : 'Connect your phone when you’re ready.'}`}</div><div class="onboarding-actions"><button id="onboarding-scan" class="secondary-button" ${pending || state.busy ? 'disabled' : ''}>${icon(pending ? 'loader-circle' : 'refresh-cw', pending ? 'spin' : '')} Check connection</button><button id="onboarding-finish" class="primary-button inline" ${pending ? 'disabled' : ''}><span>Continue to map</span>${icon('arrow-right')}</button></div>`);
     $('#onboarding-back').onclick = () => { onboardingStep = 'survey'; renderOnboarding(); paintIcons(); };
     document.querySelectorAll('[data-onboarding-check]').forEach((checkbox) => { checkbox.onchange = () => { const index = Number(checkbox.dataset.onboardingCheck); if (checkbox.checked) onboardingChecks.add(index); else onboardingChecks.delete(index); }; });
     $('#onboarding-scan').onclick = async () => { const result = await runOperation(() => api.scanDevices()); if (result && !result.devices.some((device) => device.platform === surveyPhone && device.state !== 'offline')) $('#onboarding-detection').innerHTML = `${icon('help-circle')} No ${platformName(surveyPhone)} found. Check the cable, unlock the phone, and accept its prompt.`; paintIcons(true); };
@@ -959,6 +995,9 @@ function handoffPhone() {
 }
 let connectionError = '';
 function renderConnections() {
+  const checks = leaveChecks(state, Date.now());
+  $('#leave-checks').hidden = !checks.length;
+  setContent('#leave-list', checks.map(({ ok, text }) => `<li class="${ok ? 'good' : ok === false ? 'bad' : ''}">${icon(ok ? 'check' : ok === false ? 'x' : 'help-circle')}<span>${esc(text)}</span></li>`).join(''));
   const mode = state.preferences.connection || 'usb';
   const busy = pending || state.busy, phone = handoffPhone();
   document.querySelectorAll('[data-connection]').forEach(button => {
@@ -1071,7 +1110,7 @@ $('#follow-button').onclick = () => {
   render();
 };
 $('#recenter-button').onclick = () => {
-  if (locationMode === 'route' && routeDot) map.flyTo(routeDot.getLatLng(), Math.max(14, map.getZoom()));
+  if (locationMode !== 'place' && routeDot) map.flyTo(routeDot.getLatLng(), Math.max(14, map.getZoom()));
   else if (locationMode === 'route' && routeLine) fitRoute();
   else map.flyTo(selectedPlace ? [selectedPlace.latitude, selectedPlace.longitude] : [41.8827, -87.6233], selectedPlace ? Math.max(13, map.getZoom()) : 13, { duration: 0.6 });
 };
@@ -1114,8 +1153,11 @@ $('#speed-slider').oninput = () => {
 };
 $('#realistic-toggle').onchange = () => {
   realisticMotion = $('#realistic-toggle').checked;
-  savePreferences({ realisticMotion });
-  if (routeLocked()) api.updateRouteOptions({ realistic: realisticMotion }).then(acceptState).catch(error => notify(error.message, true));
+  // A moving route can refuse the change, so save the choice only once the route has it.
+  if (routeLocked()) api.updateRouteOptions({ realistic: realisticMotion })
+    .then(next => { acceptState(next); savePreferences({ realisticMotion }); })
+    .catch(error => { realisticMotion = $('#realistic-toggle').checked = !realisticMotion; estimateCache = null; renderRoute(); paintIcons(); notify(error.message, true); });
+  else savePreferences({ realisticMotion });
   renderRoute(); paintIcons();
 };
 $('#add-route-stop').onclick = () => { if (selectedPlace) addRouteStop(selectedPlace); };
@@ -1124,7 +1166,7 @@ $('#plan-route').onclick = async () => {
   const planned = await runOperation(() => api.planRoute({ waypoints: routeStops, mode: routeMode }));
   if (planned) { setRoutePlan(planned); drawRoute(); fitRoute(); renderRoute(); paintIcons(); }
 };
-const playRoute = () => runOperation(() => state.route?.status === 'running' && routeLocked() ? api.pauseRoute() : state.route?.status === 'paused' && routeLocked() ? api.resumeRoute()
+const playRoute = () => runOperation(() => (state.route?.status === 'running' || state.route?.autoResume) && routeLocked() ? api.pauseRoute() : state.route?.status === 'paused' && routeLocked() ? api.resumeRoute()
   : api.startRoute({ deviceId: selectedDeviceId, routeId: routePlan?.id, mode: playbackMode(), realistic: realisticMotion, topSpeedMph: shownSpeed(playbackMode(), routeSpeeds[playbackMode()]), gateMinutes }));
 let gateTimer;
 $('#gate-slider').oninput = () => {
@@ -1145,7 +1187,7 @@ $('#wander-radius').oninput = () => {
   wanderRadius = Number($('#wander-radius').value);
   drawWander(); renderRoute(); paintIcons();
 };
-$('#wander-radius').onchange = fitWander;
+$('#wander-radius').onchange = () => { fitWander(); savePreferences({ wanderRadius }); };
 $('#wander-speed').oninput = () => {
   routeSpeeds.walk = clampSpeedMph('walk', Number($('#wander-speed').value));
   $('#wander-speed-value').textContent = speedText(routeSpeeds.walk);
@@ -1177,7 +1219,7 @@ $('#route-name-form').onsubmit = async (event) => {
   event.preventDefault();
   const name = $('#route-name').value.trim();
   if (!name) return;
-  const result = await runOperation(() => routeBeingNamed ? api.renameSavedRoute({ id: routeBeingNamed.id, name }) : api.saveRoute({ name }), routeBeingNamed ? 'Route renamed.' : 'Route saved.');
+  const result = await runOperation(() => routeBeingNamed ? api.renameSavedRoute({ id: routeBeingNamed.id, name }) : api.saveRoute({ name, mode: playbackMode() }), routeBeingNamed ? 'Route renamed.' : 'Route saved.');
   if (result) { if (!routeBeingNamed && routePlan) routePlan = { ...routePlan, name }; $('#route-name-dialog').close(); }
 };
 $('#import-gpx').onclick = async () => {
@@ -1194,6 +1236,7 @@ $('#restore-button').onclick = () => runOperation(() => api.stopLocation(), 'Res
 $('#toast-close').onclick = () => { $('#toast').hidden = true; clearTimeout(toastTimer); };
 $('#install-runtime').onclick = () => runOperation(() => api.installRuntime(), 'Device tools checked.');
 $('#guardrails-preference').onchange = () => runOperation(() => api.updatePreferences({ travelGuardrails: $('#guardrails-preference').checked }));
+$('#auto-resume-preference').onchange = () => runOperation(() => api.updatePreferences({ autoResume: $('#auto-resume-preference').checked }));
 $('#restore-preference').onchange = () => runOperation(() => api.updatePreferences({ restoreOnQuit: $('#restore-preference').checked }));
 const saveTailscale = async (address, message) => {
   const platform = $('#tailscale-phone').value;

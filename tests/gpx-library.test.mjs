@@ -109,7 +109,8 @@ test('controller saves, loads, imports and exports routes without touching the p
   await assert.rejects(c.saveRoute(), /Plan or import/);
   assert.throws(() => c.exportGpx(), /Plan, load or import/);
   await c.planRoute({ waypoints: planned.waypoints, mode: 'drive' });
-  await c.saveRoute({ name: 'Commute' });
+  await c.saveRoute({ name: 'Commute', mode: 'walk' });
+  assert.equal(c.state.savedRoutes[0].mode, 'drive', 'A planned route keeps the network it was planned on.');
   assert.deepEqual(c.state.savedRoutes.map(r => r.name), ['Commute']);
   const loaded = await c.loadSavedRoute(c.state.savedRoutes[0].id);
   assert.deepEqual(loaded.coordinates, planned.coordinates);
@@ -119,6 +120,11 @@ test('controller saves, loads, imports and exports routes without touching the p
   const imported = await c.importGpx(exported.gpx, { mode: 'walk' });
   assert.equal(imported.route.mode, 'walk'); assert.equal(imported.route.provider, 'gpx');
   assert.deepEqual(imported.route.coordinates, planned.coordinates);
+  await c.saveRoute({ name: 'Ride', mode: 'bike' });
+  const ride = c.state.savedRoutes.find(route => route.name === 'Ride');
+  assert.equal(ride.mode, 'bike', 'A recorded track is saved with the mode it is shown in.');
+  assert.equal((await c.loadSavedRoute(ride.id)).mode, 'bike');
+  await c.deleteSavedRoute(ride.id);
   const stops = await c.importGpx('<gpx><rte><rtept lat="1" lon="2"/><rtept lat="1.5" lon="2.5"/></rte></gpx>');
   assert.equal(stops.stops.length, 2);
   await c.renameSavedRoute({ id: c.state.savedRoutes[0].id, name: 'Old commute' });

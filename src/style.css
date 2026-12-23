@@ -1,4 +1,4 @@
-/* Wraith — Spectral theme. Light tokens first; dark applies from the system or an explicit choice. */
+/* Wraith: Spectral theme. Light tokens first; dark applies from the system or an explicit choice. */
 :root {
   color-scheme: light;
   --bg: #f3f0fb;
@@ -421,6 +421,12 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
 .setup-detection { margin-top: 10px; color: var(--good); font-size: 13px; text-align: right; }
 .wifi-steps { padding-left: 20px; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .wifi-steps li + li { margin-top: 8px; }
+.leave-list { display: grid; gap: 10px; margin-top: 10px; padding: 0; list-style: none; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.leave-list li { display: flex; gap: 9px; }
+.leave-list svg { flex: none; width: 16px; height: 16px; margin-top: 2px; }
+.leave-list .good svg { color: var(--good); }
+.leave-list .bad svg { color: var(--warn); }
+.settings-group > .setting-row + .setting-row { margin-top: 14px; }
 .wifi-form { display: grid; gap: 8px; margin-top: 16px; }
 .wifi-form .secondary-button { justify-self: start; margin-top: 4px; }
 #wifi-dialog > .location-modes { margin: 4px 0 10px; }
@@ -488,7 +494,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
 }
 #route-pin-slot .coordinate-form { margin: 0 0 8px; }
 .route-active #route-pin-slot { display: none; }
-/* Keep map overlays (z-index 450–600) inside the map, under title-bar popovers and menus. */
+/* Keep map overlays (z-index 450 to 600) inside the map, under title-bar popovers and menus. */
 .map-workspace { isolation: isolate; }
 /* Wander mode */
 .wander-area { stroke: var(--route); stroke-width: 2; stroke-dasharray: 6 6; fill: var(--accent); fill-opacity: 0.08; }

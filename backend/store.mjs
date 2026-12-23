@@ -1,10 +1,12 @@
 import { mkdir, readFile, writeFile, rename, copyFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { WANDER_RADIUS_METERS } from './validation.mjs';
 
 export const defaults = () => ({
   schemaVersion: 1, savedPlaces: [], recentPlaces: [], session: null,
   preferences: {
     restoreOnQuit: true,
+    autoResume: true,
     connection: 'usb',
     geocoderUrl: 'https://photon.komoot.io/api/',
     onboardingComplete: false,
@@ -17,6 +19,7 @@ export const defaults = () => ({
     realisticMotion: true,
     routeSpeeds: { drive: 70, bike: 14, walk: 3.2, fly: 520 },
     gateMinutes: 45,
+    wanderRadius: WANDER_RADIUS_METERS.defaultMeters,
     travelGuardrails: true,
     dismissedWifiPrompts: [],
     tailscale: null,

@@ -1,6 +1,6 @@
 {
   "name": "wraith",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "private": true,
   "description": "Choose a place. Set your phone's location over USB or Wi-Fi.",
   "author": "Tootsalot",
@@ -63,6 +63,10 @@
       {
         "from": "resources/android",
         "to": "android"
+      },
+      {
+        "from": "resources/airports",
+        "to": "airports"
       }
     ],
     "asar": true,

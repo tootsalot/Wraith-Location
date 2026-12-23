@@ -713,7 +713,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bridge_module.sys, "platform", "linux"):
             self.assertIn("sudo apt install usbmuxd", bridge_module.explain(ConnectionFailedToUsbmuxdError()))
         with patch.object(bridge_module.sys, "platform", "win32"):
-            self.assertIn("install iTunes", bridge_module.explain(ConnectionFailedToUsbmuxdError()))
+            self.assertIn("install Apple Devices or iTunes", bridge_module.explain(ConnectionFailedToUsbmuxdError()))
 
 
 if __name__ == "__main__":

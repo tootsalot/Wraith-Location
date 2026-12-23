@@ -95,6 +95,9 @@ export function validateResources({ root = projectRoot, platform = process.platf
       iosInfo.bridgeSha256 !== bridgeSha256) {
     throw new Error('iPhone sidecar build metadata is stale or does not match the target.');
   }
+  if (json('resources/airports/provenance.json').sha256 !== sha256(file('resources/airports/airports.bin'))) {
+    throw new Error('Airport maps do not match their recorded checksum. Run scripts/build-airports.py again.');
+  }
   if (smoke) {
     // Neither smoke check enumerates or changes devices. ADB version does not start its server.
     const adbCheck = spawnSync(adb, ['version'], { encoding: 'utf8', timeout: 15000, windowsHide: true });

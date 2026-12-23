@@ -7,8 +7,11 @@ import { Store } from '../backend/store.mjs';
 import { RouteLibrary } from '../backend/library.mjs';
 import { MAX_GPX_BYTES } from '../backend/gpx.mjs';
 import { Controller } from '../backend/controller.mjs';
+import { Airports } from '../backend/airports.mjs';
+import { Router } from '../backend/routing.mjs';
 import { Geocoder, UNNAMED_LABELS } from '../backend/geocoder.mjs';
 import { Providers } from '../backend/providers.mjs';
+import { needsComputerAwake } from '../backend/health.mjs';
 import { place } from '../backend/validation.mjs';
 import { IosAdapter } from '../backend/ios.mjs';
 import { AndroidAdapter } from '../backend/android.mjs';
@@ -23,7 +26,7 @@ app.setName('Wraith');
 if (process.platform === 'win32') app.setAppUserModelId(app.isPackaged ? 'io.github.tootsalot.wraith' : process.execPath);
 protocol.registerSchemesAsPrivileged([{ scheme: 'wraith', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 
-let window, controller, poll, wakeLock, quitting = false, quitPending = false;
+let window, controller, poll, wakeLock, quitting = false, quitPending = false, closing = false;
 // Hold shown notifications so a click still reaches its handler after garbage collection.
 const shownNotifications = new Set();
 // Window chrome colours match the renderer's Spectral theme tokens.
@@ -92,9 +95,10 @@ async function boot() {
   const callbacks = { onSessionEnd: event => controller?.sessionEnded(event), onLocationRefresh: event => controller?.locationRefreshed(event) };
   const ios = new IosAdapter({ ...options, ...callbacks });
   const android = new AndroidAdapter({ ...options, ...callbacks });
-  controller = new Controller({ adapters: { ios, android }, network: wifiStatus, store: new Store(path.join(app.getPath('userData'), 'settings.json')), library: new RouteLibrary(path.join(app.getPath('userData'), 'routes.json')) });
+  controller = new Controller({ adapters: { ios, android }, network: wifiStatus, store: new Store(path.join(app.getPath('userData'), 'settings.json')), library: new RouteLibrary(path.join(app.getPath('userData'), 'routes.json')),
+    router: new Router({ airports: new Airports(path.join(options.resourcesPath, 'airports', 'airports.bin')) }) });
   controller.on('state', state => {
-    const active = state.session && ['active', 'applying', 'reconnecting'].includes(state.session.status);
+    const active = needsComputerAwake(state.session);
     if (active && wakeLock == null) wakeLock = powerSaveBlocker.start('prevent-app-suspension');
     if (!active && wakeLock != null) { powerSaveBlocker.stop(wakeLock); wakeLock = null; }
     syncTheme(state.preferences.theme);
@@ -103,7 +107,7 @@ async function boot() {
   controller.on('alert', ({ type, title, body }) => {
     const settings = controller.state.preferences.notifications || {};
     // Quitting ends the session on purpose; a notification then would outlive the window.
-    if (quitPending || quitting || settings.enabled === false || settings[type] === false || !Notification.isSupported()) return;
+    if (closing || quitting || settings.enabled === false || settings[type] === false || !Notification.isSupported()) return;
     // While Wraith is in front, its own status bar already shows the change.
     if (window && !window.isDestroyed() && window.isFocused() && !window.isMinimized()) return;
     const notification = new Notification({ title, body });
@@ -220,7 +224,9 @@ async function boot() {
   else if (existsSync(path.join(dist, 'index.html'))) await window.loadURL('wraith://app/index.html');
   else throw new Error('Build the interface first with npm run build.');
   await controller.init();
-  poll = setInterval(() => controller.scanDevices().catch(error => { controller.state.warning = error.message; controller.notify(); }), 2000);
+  const checkPower = () => controller.setOnBattery(powerMonitor.isOnBatteryPower());
+  checkPower();
+  poll = setInterval(() => { checkPower(); controller.scanDevices().catch(error => { controller.state.warning = error.message; controller.notify(); }); }, 2000);
   powerMonitor.on('suspend', () => controller.suspend().catch(() => {}));
   powerMonitor.on('resume', () => controller.resume().catch(() => {}));
 }
@@ -230,7 +236,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (quitPending) return;
   quitPending = true;
-  finishQuit().finally(() => { quitPending = false; });
+  finishQuit().finally(() => { quitPending = false; closing = false; });
 });
 
 async function finishQuit() {
@@ -238,6 +244,12 @@ async function finishQuit() {
     await dialog.showMessageBox(window, { type: 'info', message: 'A device operation is still running.', detail: 'Wait for it to finish before closing Wraith.', buttons: ['Keep Wraith open'] });
     return;
   }
+  if (controller.state.session?.status === 'active') {
+    const restores = controller.state.preferences.restoreOnQuit;
+    const answer = await dialog.showMessageBox(window, { type: 'warning', message: 'Closing Wraith ends the location on your phone.', detail: `${restores ? 'Wraith will restore your real location first.' : 'Your phone may go back to its real location.'} To keep the location running, keep Wraith open. You can minimize it.`, buttons: ['Keep Wraith open', restores ? 'Restore and close' : 'Close'], defaultId: 0, cancelId: 0 });
+    if (answer.response !== 1) return;
+  }
+  closing = true;
   if (controller.state.session && controller.state.preferences.restoreOnQuit) {
     try { await controller.stopLocation(); }
     catch (error) {

@@ -40,11 +40,13 @@ target phone application, test date and operator.
 16. Offline first-time iOS image download: preparation error is actionable.
 17. Repeated start/stop: no orphan helper processes, automatic resume after Restore, or automatic resume after restarting Wraith.
 18. Healthy iPhone session across repeated discovery polls: fresh DVT acknowledgements keep the selected connection ready and Update usable; confirm an actual disconnect is still detected.
-19. Restore during automatic reconnection: the retry is canceled, pending recovery finishes before clear, and a late acknowledgement does not reactivate the session.
+19. Restore during automatic reconnection: the retry is cancelled, pending recovery finishes before clear, and a late acknowledgement does not reactivate the session.
 20. Connect a different ready USB phone while the saved session is `unknown`,
     `waiting`, or `error`: Wraith discards the old recovery record, cancels its retry,
     and allows Prepare/Set on the new phone without sending Restore to the old phone.
     Confirm the old phone is described as potentially retaining its simulated location.
+    If the old phone dropped off Wi-Fi and Wraith is still retrying it, Wraith keeps waiting
+    for it instead, until Restore.
 21. Repeat the replacement check while the old session is `active`, `applying`,
     `reconnecting`, or `stopping`: Wraith keeps that session and does not silently
     switch phones. Reconnect the same phone and confirm its unresolved record is kept.

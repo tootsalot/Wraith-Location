@@ -117,6 +117,7 @@ test('wander mode walks footpaths between spots inside the circle and lingers at
   const calls = [];
   const f = await fixture(t, { router: straightRouter(calls) });
   await assert.rejects(f.c.startWander({ deviceId: f.phone.id, ...anchor, radiusMeters: 10 }), /radius/);
+  await assert.rejects(f.c.startWander({ deviceId: f.phone.id, ...anchor, radiusMeters: 2500 }), /between 50 m and 2 km/);
   await f.c.startWander({ deviceId: f.phone.id, ...anchor, radiusMeters: 200, topSpeedMph: 3 });
   const route = f.c.state.route;
   assert.equal(route.kind, 'wander'); assert.equal(route.status, 'running'); assert.equal(route.phase, 'lingering');
@@ -143,6 +144,20 @@ test('wander mode walks footpaths between spots inside the circle and lingers at
   assert.equal(route.topSpeedMph, 2);
   await f.c.stopLocation();
   assert.equal(f.c.state.route, null); assert.equal(f.c.wander, null);
+});
+
+test('wander remembers its radius and its alerts say wandering', async t => {
+  const f = await fixture(t, { router: straightRouter() });
+  assert.equal(f.c.state.preferences.wanderRadius, 300);
+  await f.c.updatePreferences({ wanderRadius: 750 });
+  assert.equal(f.c.state.preferences.wanderRadius, 750);
+  await f.c.updatePreferences({ wanderRadius: 9000 });
+  assert.equal(f.c.state.preferences.wanderRadius, 2000, 'Kept inside the range the slider offers.');
+  await assert.rejects(f.c.updatePreferences({ wanderRadius: 'big' }), /wander radius/);
+  await f.c.startWander({ deviceId: f.phone.id, ...anchor, radiusMeters: 150 });
+  f.advance(5000); await f.c.tickRoute();
+  assert.equal(f.c.state.route.status, 'paused');
+  assert.equal(f.alerts.at(-1).title, 'Wandering paused');
 });
 
 test('wander keeps moving in a straight line when footpaths are unavailable', async t => {

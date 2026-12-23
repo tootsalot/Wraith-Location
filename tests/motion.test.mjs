@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Motion, MODES, findTurns, estimateSeconds, estimateTrip, DRIVE_OVER_LIMIT_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph, FlightMotion, FLIGHT_GATE_MINUTES, FLIGHT_HOLD_SECONDS, FLIGHT_ARRIVAL_HOLD_SECONDS, createMotion } from '../backend/motion.mjs';
+import { Motion, MODES, findTurns, estimateSeconds, estimateTrip, DRIVE_VARIATION_MPH, UNKNOWN_ROAD_MPH, clampSpeedMph, FlightMotion, FLIGHT_GATE_MINUTES, FLIGHT_HOLD_SECONDS, FLIGHT_ARRIVAL_HOLD_SECONDS, createMotion } from '../backend/motion.mjs';
 import { flightPath } from '../backend/routing.mjs';
 import { measurePath, distanceBetween, pointAlong, MPS_PER_MPH, simplifyPath } from '../backend/geo.mjs';
 
@@ -18,14 +18,14 @@ test('constant playback keeps the original exact 45 mph motion without jitter', 
   assert.equal(step.waiting, false);
 });
 
-test('realistic driving accelerates smoothly and cruises a few mph over the posted limit', () => {
+test('realistic driving accelerates smoothly and cruises near the posted limit', () => {
   const motion = new Motion(straight, posted30, { mode: 'drive', realistic: true, topSpeedMph: 80, seed: 7 });
   const samples = run(motion, 70);
   assert.ok(mph(samples[0].speedMps) < 10, 'Starts from standstill.');
   for (let i = 1; i < samples.length; i++) assert.ok(samples[i].speedMps - samples[i - 1].speedMps <= MODES.drive.accel + 1e-9, 'No instant speed jumps.');
   const cruising = samples.slice(25, 60).map(s => mph(s.speedMps));
-  assert.ok(Math.min(...cruising) >= 30 + 2, `cruise ${Math.min(...cruising)}`);
-  assert.ok(Math.max(...cruising) <= 30 + DRIVE_OVER_LIMIT_MPH * 1.5 + 0.01, `cruise ${Math.max(...cruising)}`);
+  assert.ok(Math.min(...cruising) >= 30 * 0.95 - DRIVE_VARIATION_MPH * 0.25 - 0.01, `cruise ${Math.min(...cruising)}`);
+  assert.ok(Math.max(...cruising) <= 30 * 0.95 + DRIVE_VARIATION_MPH * 0.5 + 0.01, `cruise ${Math.max(...cruising)}`);
   assert.equal(samples[30].posted, true);
   assert.ok(Math.abs(mph(samples[30].limitMps) - 30) < 1e-9);
 });
@@ -55,7 +55,8 @@ test('corners slow drivers to a believable turning speed', () => {
   assert.equal(findTurns(corner).length, 1);
   assert.ok(Math.abs(findTurns(corner)[0].angle - 90) < 1);
   const motion = new Motion(corner, { spans: [[0, 2, 72, 1]], signals: [] }, { realistic: true, topSpeedMph: 80, random: () => 0.5 });
-  const samples = run(motion, 200);
+  // Sampled four times a second, so the slowest moment isn't missed between samples.
+  const samples = []; while (!motion.done) samples.push(motion.step(0.25));
   const nearTurn = samples.filter(s => Math.abs(s.distance - corner.cumulative[1]) < 15).map(s => mph(s.speedMps));
   assert.ok(nearTurn.length && Math.min(...nearTurn) < 16 && Math.max(...nearTurn) < 27, `turn speeds ${nearTurn}`);
   assert.ok(Math.max(...samples.map(s => mph(s.speedMps))) > 35, 'Faster on the straights.');
@@ -82,7 +83,7 @@ test('walking and cycling follow the chosen speed, and unknown roads use a city 
     assert.ok(speeds.at(-1) <= top + 1e-9 && typical > top * 0.75, `${mode}: median ${typical}, max ${speeds.at(-1)}`);
   }
   const drive = run(new Motion(straight, { spans: [], signals: [] }, { realistic: true, topSpeedMph: 90, seed: 5 }), 60).slice(30);
-  assert.ok(drive.every(s => mph(s.speedMps) <= UNKNOWN_ROAD_MPH + DRIVE_OVER_LIMIT_MPH * 1.5 + 0.01));
+  assert.ok(drive.every(s => mph(s.speedMps) <= UNKNOWN_ROAD_MPH + DRIVE_VARIATION_MPH * 0.5 + 0.01));
   assert.equal(clampSpeedMph('walk', 50), MODES.walk.maxMph);
 });
 
@@ -99,6 +100,45 @@ test('remaining time falls as the route progresses and realistic estimates inclu
   const constant = estimateSeconds(straight, posted30, { realistic: false, topSpeedMph: 45 });
   assert.ok(Math.abs(constant - straight.distanceMeters / (45 * MPS_PER_MPH)) < 1e-6);
   assert.ok(estimateSeconds(straight, posted30, { realistic: true, topSpeedMph: 80 }) > straight.distanceMeters / (40 * MPS_PER_MPH));
+});
+
+// A straight road with a light every `spacing` metres, posted at `limit` mph.
+const street = (miles, limit, spacing) => {
+  const meters = miles * 1609.344, count = Math.round(meters / 100), step = meters / count / 111195;
+  const path = measurePath(Array.from({ length: count + 1 }, (_, i) => [i * step, 0]));
+  const every = spacing && Math.round(spacing / 100);
+  return [path, { spans: [[0, count, limit * 1.609344, 1]], signals: spacing ? Array.from({ length: Math.floor((count - 1) / every) }, (_, i) => (i + 1) * every) : [] }];
+};
+const drive = { mode: 'drive', realistic: true, topSpeedMph: 70 };
+const averageMph = ([path, profile]) => mph(path.distanceMeters / estimateSeconds(path, profile, drive));
+
+test('drives average normal daytime speeds: slow downtown, moderate on arterials, near the limit on freeways', () => {
+  const downtown = averageMph(street(3, 30, 200)), arterial = averageMph(street(5, 45, 800)), freeway = averageMph(street(30, 65, 0));
+  assert.ok(downtown > 10 && downtown < 17, `downtown ${downtown}`);
+  assert.ok(arterial > 26 && arterial < 36, `arterial ${arterial}`);
+  assert.ok(freeway > 62 && freeway < 66, `freeway ${freeway}`);
+});
+
+test('the estimate matches the average of many real playbacks', () => {
+  for (const mode of ['drive', 'bike']) for (const road of [street(3, 30, 200), street(5, 45, 800)]) {
+    const options = { mode, realistic: true, topSpeedMph: MODES[mode].defaultMph }, runs = 40;
+    let seconds = 0;
+    for (let seed = 1; seed <= runs; seed++) seconds += run(new Motion(...road, { ...options, seed }), 10000).length / runs;
+    const estimate = estimateSeconds(...road, options);
+    assert.ok(Math.abs(estimate - seconds) < seconds * 0.05, `${mode}: estimate ${estimate}, played ${seconds}`);
+  }
+});
+
+test('turning without a light sometimes means waiting for a gap', () => {
+  const waits = Array.from({ length: 200 }, (_, seed) => new Motion(corner, { spans: [[0, 2, 48, 1]], signals: [] }, { ...drive, seed }).stops);
+  const some = waits.filter(stops => stops.length);
+  assert.ok(some.length > 70 && some.length < 130, `${some.length} of 200`);
+  assert.ok(some.every(([stop]) => Math.abs(stop.at - corner.cumulative[1]) < 1 && stop.dwell >= 2 && stop.dwell <= 12));
+});
+
+test('a recorded track gets no invented lights, because its speeds already include its stops', () => {
+  const path = street(5, 30, 0)[0], profile = { spans: [[0, path.coordinates.length - 1, 36, 2]] };
+  for (let seed = 0; seed < 20; seed++) assert.equal(new Motion(path, profile, { ...drive, seed }).stops.length, 0);
 });
 
 test('path simplification keeps corners and drops redundant points', () => {

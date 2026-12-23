@@ -1,3 +1,5 @@
+export const WANDER_RADIUS_METERS = Object.freeze({ min: 50, max: 2000, defaultMeters: 300 });
+
 export function coordinates(value) {
   if (!value || typeof value !== 'object') throw new Error('Choose a location first.');
   const { latitude, longitude } = value;

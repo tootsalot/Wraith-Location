@@ -79,7 +79,7 @@ export function offsetPoint({ latitude, longitude }, east, north) {
   return { latitude: Math.max(-90, Math.min(90, lat)), longitude: ((lon + 540) % 360) - 180 };
 }
 
-// Douglas–Peucker simplification in metres, using a local flat projection per segment.
+// Douglas-Peucker simplification in metres, using a local flat projection per segment.
 export function simplifyPath(coordinates, toleranceMeters = 1) {
   return simplifyIndices(coordinates, toleranceMeters).map(i => coordinates[i]);
 }

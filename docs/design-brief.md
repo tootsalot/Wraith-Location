@@ -1,6 +1,6 @@
 # Wraith design brief
 
-Status: version 0.5.2. See `validation.md` for what has been checked and
+Status: version 0.6.0. See `validation.md` for what has been checked and
 `hardware-test-matrix.md` for real-device results.
 
 ## Product
@@ -8,14 +8,16 @@ Status: version 0.5.2. See `validation.md` for what has been checked and
 Wraith is a free, open-source Electron app for Windows, macOS and Linux that sets an iPhone's or
 Android phone's location from a computer, over USB or Wi-Fi.
 
-- One phone session at a time: hold a place, or follow a route.
+- One phone session at a time: hold a place, follow a route, or wander on foot inside a
+  circle around a point.
 - Routes run through up to 12 ordered stops as a drive, bike ride, walk or flight, sending a
-  position every second. Flights follow great-circle legs planned offline, with a gate wait,
+  position every second. Flights follow great-circle legs planned offline, gate to gate along real
+  taxiways and runways where the bundled airport map (`backend/airports.mjs`) has them, with a gate wait,
   taxi, takeoff line, climb, cruise, descent, landing, a wait for a gate and taxi-in for each leg.
 - Travel guardrails (on by default) keep each mode's speed in a believable range, keep
   flights realistic with at least a 30 minute gate wait, and refuse jumps over 1 km from
   the held location. Turning them off turns the limits into warnings.
-- Realistic motion is the default: posted limits (drivers about 5 mph over), corner
+- Realistic motion is the default: near posted limits, slower between close lights, corner
   slowing, occasional traffic-light stops, pace drift and GPS-like position noise. It can
   be turned off for exact constant speed.
 - After arrival the phone holds the destination and route editing unlocks without
@@ -45,15 +47,18 @@ status. Device control stays in the main process, isolated from remote map and s
 
 ## Behaviour defaults
 
-- Selecting a pin changes only the preview; Set location, Update location or Start route
-  changes the phone.
+- Selecting a pin changes only the preview; Set location, Update location, Start
+  route or Start wandering changes the phone.
 - One unresolved session at a time. An `unknown`, `waiting` or `error` record for a different
-  phone is discarded when another usable phone appears; `active`, `applying`, `reconnecting`
+  phone is discarded when another usable phone appears, except while Wraith is still retrying a
+  phone that dropped off Wi-Fi; `active`, `applying`, `reconnecting`
   and `stopping` sessions stay protected.
 - A disconnected phone is reconnected automatically to the same target while Wraith stays open.
+  A route that Wraith paused itself continues from the held point after three on-time answers,
+  for up to 10 minutes; one the user paused never does. A setting turns this off.
   After a restart, Retry or Restore is manual.
-- Restore cancels automatic reconnection and waits for any in-progress recovery. Quit restores
-  by default; failures leave a recovery record.
+- Restore cancels automatic reconnection and waits for any in-progress recovery. Closing
+  Wraith while a location is active asks first. Quit restores by default; failures leave a recovery record.
 - Discarding an old record never sends Restore to the old phone, which may keep its simulated
   location until restarted or restored.
 
@@ -64,7 +69,7 @@ status. Device control stays in the main process, isolated from remote map and s
   and follow the system or the Settings choice.
 - **Type:** Geologica, bundled locally (no web fonts at runtime).
 - **Layout:** title bar with search, phone menu, setup and settings; a side panel that switches
-  between Place and Route, with a Library view; the map with tinted OpenStreetMap tiles.
+  between Place, Route and Wander, with a Library view; the map with tinted OpenStreetMap tiles.
 - **The one bold element:** the playback bar along the bottom of the map: speed against the
   limit, a progress line with a mark for each traffic light, time left and Restore.
 
@@ -74,7 +79,8 @@ status. Device control stays in the main process, isolated from remote map and s
 - A disconnected iPhone cannot receive a clear command; Wraith shows the state as unverified
   rather than restored.
 - Acknowledgements and readbacks are not proof of what a phone app displays.
-- First-time iPhone preparation needs internet for developer support files.
+- First-time iPhone preparation needs internet for Apple's developer files (from GitHub)
+  and Apple's approval of them for that phone.
 - Public map, search and routing services have usage limits and attribution requirements.
 - Installers are unsigned until signing credentials are configured.
 

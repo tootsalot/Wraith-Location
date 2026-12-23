@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { place, text } from './validation.mjs';
-import { measurePath, pointAlong, distanceBetween, MPS_PER_MPH } from './geo.mjs';
+import { measurePath, pointAlong, distanceBetween, bearing, offsetPoint, MPS_PER_MPH } from './geo.mjs';
 import { MODES, CONSTANT_SPEED_MPH, MIN_FLIGHT_METERS, estimateSeconds } from './motion.mjs';
 import { USER_AGENT } from './version.mjs';
 
@@ -12,6 +12,8 @@ const VALHALLA_URL = 'https://valhalla1.openstreetmap.de';
 const VALHALLA_COSTING = { drive: 'auto', bike: 'bicycle', walk: 'pedestrian' };
 const OSRM_URLS = { drive: 'https://router.project-osrm.org', bike: 'https://routing.openstreetmap.de/routed-bike', walk: 'https://routing.openstreetmap.de/routed-foot' };
 const FLIGHT_POINT_SPACING_METERS = 5000;
+// In the air near an airport: straight out after takeoff, a turn on course, and a straight final approach.
+const CLIMB_OUT_STRAIGHT_METERS = 3000, FINAL_STRAIGHT_METERS = 15000, TURN_RADIUS_METERS = 5000, TURN_STEP_DEGREES = 5;
 const TRACE_CHUNK_POINTS = 4000, TRACE_CHUNK_METERS = 150000, TRACE_MAX_CHUNKS = 8;
 const MAX_BODY = 8_000_000;
 
@@ -66,6 +68,21 @@ export function spansFromSegments(segments) {
   return spans.filter(span => span[2] != null);
 }
 
+// Gates and runways of each flight, with the path indices where its runway parts start and end.
+function normalizeFlights(flights, legs) {
+  const end = value => ({ airport: text(value.airport, '', 8) || null, terminal: text(value.terminal, '', 120) || null, gate: text(value.gate, '', 20) || null, runway: text(value.runway, '', 20) || null });
+  if (!Array.isArray(flights) || flights.length !== legs?.length - 1) throw new Error('Invalid flight data.');
+  return flights.map((flight, i) => {
+    const departure = flight?.departure ?? null, arrival = flight?.arrival ?? null;
+    const marks = [legs[i], ...(departure ? [departure.runwayStart] : []), ...(arrival ? [arrival.runwayStart, arrival.runwayExit] : []), legs[i + 1]];
+    if (!marks.every((index, j) => Number.isInteger(index) && (j === 0 || index > marks[j - 1]))) throw new Error('Invalid flight data.');
+    return {
+      departure: departure && { ...end(departure), runwayStart: departure.runwayStart },
+      arrival: arrival && { ...end(arrival), runwayStart: arrival.runwayStart, runwayExit: arrival.runwayExit },
+    };
+  });
+}
+
 // Validate a route from disk or a file before it can drive a phone.
 export function normalizeRoute(input) {
   if (!input || typeof input !== 'object') throw new Error('Invalid route.');
@@ -96,6 +113,7 @@ export function normalizeRoute(input) {
       !legs.every((index, i) => Number.isInteger(index) && (i === 0 || index > legs[i - 1]))) throw new Error('Invalid flight data.');
     profile.legs = legs.slice();
   }
+  if (input.profile?.flights != null) profile.flights = normalizeFlights(input.profile.flights, profile.legs);
   const provider = ['valhalla', 'osrm', 'gpx', 'flight'].includes(input.provider) ? input.provider : 'gpx';
   if (provider === 'flight' && (mode !== 'fly' || !profile.legs)) throw new Error('Invalid flight data.');
   return {
@@ -107,25 +125,72 @@ export function normalizeRoute(input) {
   };
 }
 
-// Flights need no routing service: each leg is the great-circle path between two stops,
-// split into short segments so the map draws the curve. Nothing is sent online.
-export function flightPath(waypoints) {
-  const coordinates = [], legs = [0];
+const lonLat = ({ longitude, latitude }) => [round6(longitude), round6(latitude)];
+const ahead = ([longitude, latitude], heading, meters) => lonLat(offsetPoint({ latitude, longitude }, Math.sin(heading * Math.PI / 180) * meters, Math.cos(heading * Math.PI / 180) * meters));
+// Points of a steady turn from `start` until the plane points at `target`.
+function turnToward(start, heading, target, radius) {
+  const off = at => ((bearing(at, target) - heading + 540) % 360) - 180;
+  const points = [start], side = Math.sign(off(start)) || 1, chord = 2 * radius * Math.sin(TURN_STEP_DEGREES * Math.PI / 360);
+  for (let turned = 0; turned < 270 && off(points.at(-1)) * side > TURN_STEP_DEGREES; turned += TURN_STEP_DEGREES) {
+    points.push(ahead(points.at(-1), heading + side * TURN_STEP_DEGREES / 2, chord));
+    heading += side * TURN_STEP_DEGREES;
+  }
+  return points;
+}
+
+// The path in the air: on along the takeoff runway, a turn on course, the great circle, and a turn
+// onto a straight approach. An end without an airport map has no runway to line up with.
+function airPath(from, to, takeoff, landing) {
+  const meters = distanceBetween(from, to), radius = Math.min(TURN_RADIUS_METERS, meters * 0.06);
+  const out = takeoff == null ? from : ahead(from, takeoff, Math.min(CLIMB_OUT_STRAIGHT_METERS, meters * 0.05));
+  const final = landing == null ? to : ahead(to, landing + 180, Math.min(FINAL_STRAIGHT_METERS, meters * 0.25));
+  let leaving = [out], joining = [final];
+  // Each turn aims at where the other one ends, so a second pass settles both.
+  for (let pass = 0; pass < 3; pass++) {
+    if (takeoff != null) leaving = turnToward(out, takeoff, joining.at(-1), radius);
+    if (landing != null) joining = turnToward(final, landing + 180, leaving.at(-1), radius);
+  }
+  const start = leaving.at(-1), end = joining.at(-1), cruise = [];
+  const leg = measurePath([start, end]), pieces = Math.ceil(leg.distanceMeters / FLIGHT_POINT_SPACING_METERS);
+  for (let j = 1; j < pieces; j++) cruise.push(lonLat(pointAlong(leg, leg.distanceMeters * j / pieces)));
+  return [from, ...leaving, ...cruise, ...joining.reverse(), to];
+}
+
+// Flights need no routing service: each leg is the great-circle path between two stops, split into
+// short segments so the map draws the curve. `maps` holds the bundled airport map for each stop, or
+// null. With one, the plane leaves a gate, taxis to a runway and lands the same way. Nothing is sent online.
+export function flightPath(waypoints, { maps = [], random = Math.random } = {}) {
+  const coordinates = [], legs = [0], flights = [];
+  const add = point => { const last = coordinates.at(-1); if (!last || last[0] !== point[0] || last[1] !== point[1]) coordinates.push(point); return coordinates.length - 1; };
+  let parked = null; // The gate a connecting flight leaves from is the one the last flight reached.
   for (let i = 1; i < waypoints.length; i++) {
-    const from = [waypoints[i - 1].longitude, waypoints[i - 1].latitude], to = [waypoints[i].longitude, waypoints[i].latitude];
-    if (distanceBetween(from, to) < MIN_FLIGHT_METERS) throw new Error(`Flight stops must be at least ${MIN_FLIGHT_METERS / 1000} km apart. Move stop ${i + 1} farther from stop ${i}.`);
-    const leg = measurePath([from, to]), pieces = Math.ceil(leg.distanceMeters / FLIGHT_POINT_SPACING_METERS);
-    for (let j = i === 1 ? 0 : 1; j <= pieces; j++) {
-      const point = j === pieces ? { longitude: to[0], latitude: to[1] } : pointAlong(leg, leg.distanceMeters * j / pieces);
-      coordinates.push([round6(point.longitude), round6(point.latitude)]);
+    const [fromMap, toMap] = [maps[i - 1], maps[i]];
+    const pins = [waypoints[i - 1], waypoints[i]].map(lonLat);
+    const [from, to] = [fromMap, toMap].map((map, j) => map ? [map.lon, map.lat] : pins[j]);
+    if (Math.min(distanceBetween(...pins), distanceBetween(from, to)) < MIN_FLIGHT_METERS) throw new Error(`Flight stops must be at least ${MIN_FLIGHT_METERS / 1000} km apart. Move stop ${i + 1} farther from stop ${i}.`);
+    const takeoff = fromMap?.ground('departure', { heading: bearing(from, to), near: waypoints[i - 1], gate: parked, random }) ?? null;
+    const landing = toMap?.ground('arrival', { heading: (bearing(to, from) + 180) % 360, near: waypoints[i], random }) ?? null;
+    parked = landing?.gate ?? null;
+    let departure = null, arrival = null;
+    if (takeoff) {
+      const { coordinates: ground, runwayIndex, heading, ...labels } = takeoff;
+      ground.forEach((point, j) => { const index = add(point); if (j === runwayIndex) departure = { ...labels, runwayStart: index }; });
+    } else if (i === 1) add(pins[0]);
+    airPath(coordinates.at(-1), landing ? landing.coordinates[0] : pins[1], takeoff?.heading, landing?.heading).forEach(add);
+    if (landing) {
+      const { coordinates: ground, runwayIndex, heading, ...labels } = landing;
+      const runwayStart = coordinates.length - 1;
+      ground.forEach((point, j) => { const index = add(point); if (j === runwayIndex) arrival = { ...labels, runwayStart, runwayExit: index }; });
     }
     legs.push(coordinates.length - 1);
+    flights.push({ departure, arrival });
   }
-  return { provider: 'flight', coordinates, profile: { spans: [], legs } };
+  return { provider: 'flight', coordinates, profile: { spans: [], legs, flights } };
 }
 
 export class Router {
-  constructor({ fetcher = fetch, now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), valhallaUrl = VALHALLA_URL } = {}) {
+  constructor({ fetcher = fetch, now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), valhallaUrl = VALHALLA_URL, airports = null, random = Math.random } = {}) {
+    this.airports = airports; this.random = random;
     this.fetcher = fetcher; this.now = now; this.wait = wait; this.valhallaUrl = valhallaUrl; this.lastRequest = -Infinity;
   }
   async request(url, body) {
@@ -149,7 +214,14 @@ export class Router {
     if (!MODES[mode]) throw new Error('Choose drive, bike, walk or fly.');
     if (!Array.isArray(input) || input.length < 2 || input.length > 12) throw new Error('Add between 2 and 12 route stops.');
     const waypoints = input.map(p => place(p));
-    if (mode === 'fly') return normalizeRoute({ id: randomUUID(), mode, waypoints, ...flightPath(waypoints) });
+    if (mode === 'fly') {
+      const maps = [];
+      for (const stop of this.airports ? waypoints : []) {
+        const airport = await this.airports.near(stop);
+        maps.push(airport && await this.airports.read(airport.icao));
+      }
+      return normalizeRoute({ id: randomUUID(), mode, waypoints, ...flightPath(waypoints, { maps, random: this.random }) });
+    }
     if (this.now() - this.lastRequest < 1000) throw new Error('Wait a second before planning another route.');
     this.lastRequest = this.now();
     let planned, primaryError;

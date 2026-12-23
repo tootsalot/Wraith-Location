@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { place, text, geocoderUrl } from './validation.mjs';
+import { place, text, geocoderUrl, WANDER_RADIUS_METERS } from './validation.mjs';
 import { isTailscaleAddress, tailscaleAddress } from './network.mjs';
 import { wifiEndpoint } from './android.mjs';
 import { Router, measurePath, pointAlong, normalizeRoute } from './routing.mjs';
-import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS } from './motion.mjs';
+import { Motion, createMotion, clampGateMinutes, guardSpeedMph, JUMP_WARN_METERS, MODES, CONSTANT_SPEED_MPH, clampSpeedMph, GpsDrift, DRIFT_LEVELS, MIN_FLIGHT_METERS } from './motion.mjs';
+import { ConnectionHealth, healthSummary } from './health.mjs';
 import { parseGpx, toGpx } from './gpx.mjs';
 import { MPS_PER_MPH, offsetPoint, distanceBetween, headingAlong } from './geo.mjs';
 
@@ -17,6 +18,13 @@ const connectionName = connection => connection === 'wifi' ? 'Wi-Fi' : 'USB';
 // The iPhone helper waits up to 30 seconds for a phone that dozes on Wi-Fi.
 const IOS_WIFI_GRACE_MS = 35_000;
 const QUIET_MESSAGE = 'Your iPhone has stopped answering over Wi-Fi. It may be asleep. Wraith is still trying, and waking the phone can help.';
+// After a drop a route continues by itself, but not hours later when the phone happens to come home.
+const AUTO_RESUME_LIMIT_MS = 10 * 60_000;
+const AUTO_RESUME_ANSWERS = 3;
+// A gap this short looks like GPS lag, so the trip carries on at the speed it had.
+const BRIEF_GAP_MS = 30_000;
+const PAUSE_ALERT_MS = 30_000;
+const UNSTEADY_ALERT_GAP_MS = 10 * 60_000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class Controller extends EventEmitter {
@@ -32,6 +40,8 @@ export class Controller extends EventEmitter {
     this.retryAttempts = 0;
     this.suspended = false;
     this.closing = false;
+    this.health = new ConnectionHealth(); this.unsteadyAlertAt = -Infinity;
+    this.state.health = null; this.state.onBattery = false;
     this.recoveryPromise = null;
     this.deviceMisses = new Map();
     this.router = router; this.clock = clock;
@@ -90,7 +100,7 @@ export class Controller extends EventEmitter {
   }
   async scanDevices() {
     if (this.closing) return this.snapshot();
-    this.noteQuietPhone();
+    this.noteQuietPhone(); this.reviewHealth(); this.superviseRoute();
     if (this.scanning) return this.scanning;
     if (this.state.busy) return this.snapshot();
     this.scanning = this.scan();
@@ -106,6 +116,55 @@ export class Controller extends EventEmitter {
     if (quiet === (current.message === QUIET_MESSAGE)) return;
     current.message = quiet ? QUIET_MESSAGE : 'Your iPhone is answering over Wi-Fi again.';
     this.notify();
+  }
+  noteAnswer(current) {
+    this.health.answered(this.now(), current.platform);
+    this.reviewHealth(); this.superviseRoute();
+  }
+  noteDrop() { this.health.dropped(this.now()); this.unsteadyAlertAt = this.now(); this.reviewHealth(); }
+  // Warns once while the connection still works. A drop has its own notification.
+  reviewHealth() {
+    const session = this.state.session, previous = this.state.health;
+    if (!session) this.health.reset();
+    const next = session?.status === 'active' ? this.health.report(this.now()) : null;
+    this.state.health = next;
+    if (JSON.stringify(next) !== JSON.stringify(previous)) this.notify();
+    if (next?.status !== 'unsteady' || previous?.status === 'unsteady' || this.now() - this.unsteadyAlertAt < UNSTEADY_ALERT_GAP_MS) return;
+    this.unsteadyAlertAt = this.now();
+    this.alert('attention', 'Phone connection is unreliable', `${healthSummary(next)} If the connection drops, your phone may show its real location.`);
+  }
+  // Main reports this on every poll; only a change matters.
+  setOnBattery(onBattery) {
+    if (this.state.onBattery === onBattery) return;
+    this.state.onBattery = onBattery;
+    if (onBattery && this.state.session?.status === 'active') this.alert('attention', 'Computer is on battery', 'It may go to sleep and end the phone connection. Plug it in to keep the location running.');
+    this.notify();
+  }
+  // Continues a route that Wraith paused itself, from the point the phone already holds.
+  superviseRoute() {
+    const route = this.state.route, current = this.state.session;
+    if (!route?.autoResume || route.status !== 'paused' || this.state.busy || this.suspended || this.closing) return;
+    const pausedMs = this.now() - route.pausedAt;
+    if (pausedMs > AUTO_RESUME_LIMIT_MS) {
+      route.autoResume = false; route.message = 'Paused for more than 10 minutes. Press Resume to continue from this point.';
+      this.alert('autoPaused', `${this.tripName()} still paused`, 'The connection took more than 10 minutes to recover, so Wraith is waiting for you to press Resume.');
+      this.notify(); return;
+    }
+    if (current?.status !== 'active' || current.deviceId !== route.deviceId) return;
+    if (this.health.onTime >= AUTO_RESUME_ANSWERS) { this.continueRoute(); this.notify(); return; }
+    if (pausedMs > PAUSE_ALERT_MS && !route.pauseAlerted) {
+      route.pauseAlerted = true;
+      this.alert('autoPaused', `${this.tripName()} paused`, 'Your phone is answering slowly. It continues once the connection is steady.');
+    }
+  }
+  tripName() { return this.state.route?.kind === 'wander' ? 'Wandering' : 'Route'; }
+  continueRoute({ fromStandstill = false } = {}) {
+    const route = this.state.route;
+    route.status = 'running'; route.autoResume = false; route.message = this.routeRunningMessage();
+    // Paused time never counts as travel. An aircraft can't stop in the air, so it keeps its speed.
+    const airborne = this.motion?.altitudeMeters?.() != null;
+    if (!airborne && (fromStandstill || this.clock() - this.routeStepAt > BRIEF_GAP_MS)) this.motion?.halt();
+    this.routeStepAt = this.clock(); this.scheduleRouteTick();
   }
   async scan() {
     const previousDevices = this.state.devices;
@@ -146,7 +205,8 @@ export class Controller extends EventEmitter {
       this.stopDrift();
       active.status = this.canResume(active) ? 'waiting' : 'unknown';
       this.alert('attention', 'Phone disconnected', `${active.deviceName || 'Your phone'} is no longer connected. Wraith will reconnect it when it's available.`);
-      this.pauseRouteMotion('Phone disconnected. Resume the route after this phone reconnects.');
+      this.pauseRouteMotion('Phone disconnected.', true);
+      this.noteDrop();
       active.autoReconnect = this.canResume(active);
       active.message = active.autoReconnect ? 'Phone disconnected. Waiting to reconnect this phone and resume the selected location.' : 'Phone disconnected. Connect this phone, then retry the location or restore it.';
       this.retryAt = 0;
@@ -159,6 +219,9 @@ export class Controller extends EventEmitter {
   async discardUnresolvedSessionForDifferentPhone() {
     const previous = this.state.session;
     if (!previous || !REPLACEABLE_SESSION_STATUSES.has(previous.status)) return false;
+    // Other paired phones come and go on Wi-Fi. One showing up is no reason to give up on a phone
+    // Wraith is still trying to reach; Restore gives it up.
+    if (previous.connection === 'wifi' && this.canResume(previous)) return false;
     const replacement = this.state.devices.find(device => device.id !== previous.deviceId &&
       (previous.platform === 'ios' || (previous.connection || 'usb') === 'usb' || previous.hardwareId) && ['usb', 'wifi'].includes(device.connection) && USABLE_REPLACEMENT_STATES.has(device.state));
     if (!replacement) return false;
@@ -295,13 +358,10 @@ export class Controller extends EventEmitter {
       if (connection === 'wifi' && from.state !== 'ready') throw new Error('Connect and prepare your phone over USB first.');
       if (current && (current.deviceId !== id || current.status !== 'active')) throw new Error('The phone connection changed. Try switching again.');
       const wasRunning = this.state.route?.status === 'running';
-      this.pauseRouteMotion(`Switching to ${name}. Holding the current route location.`);
+      this.pauseRouteMotion(`Switching to ${name}.`, true);
       const resumeMotion = () => {
         if (wasRunning && this.state.route?.status === 'paused' && this.state.session?.status === 'active' && !this.closing && !this.suspended) {
-          this.state.route.status = 'running';
-          this.state.route.message = this.routeRunningMessage();
-          this.motion?.halt();
-          this.routeStepAt = this.clock(); this.scheduleRouteTick();
+          this.continueRoute();
         }
         if (!this.routeLocked()) this.startDrift(this.state.session);
       };
@@ -326,6 +386,7 @@ export class Controller extends EventEmitter {
         const before = { ...current };
         use(to, next);
         if (current) {
+          this.health.reset(); // How steady the old connection was says nothing about this one.
           Object.assign(current, { id: sessionId, serial: to.serial, connection, ...(to.hardwareId ? { hardwareId: to.hardwareId } : {}), refreshCount: 0 });
           this.confirmActive(current, result);
           current.message = connection === 'wifi' ? 'Connected over Wi-Fi. You can unplug the USB cable.' : 'Connected over USB. Keep the cable connected.';
@@ -428,7 +489,7 @@ export class Controller extends EventEmitter {
     // must never cause the next device scan to resume something the user stopped.
     const recovering = this.recoveryPromise;
     if (this.state.busy && !recovering) throw new Error('Wait for the current device operation to finish.');
-    this.pauseRouteMotion();
+    this.holdRoute();
     this.stopDrift();
     this.resumeSessionId = null;
     if (this.state.session) this.state.session.autoReconnect = false;
@@ -448,7 +509,7 @@ export class Controller extends EventEmitter {
       try {
         if (recovering) await this.adapters[device.platform].reset?.(device);
         await this.adapters[device.platform].clear(device);
-        this.state.session = null; await this.persist(); this.state.route = null; this.wander = null; return this.snapshot();
+        this.state.session = null; await this.persist(); this.state.route = null; this.wander = null; this.reviewHealth(); return this.snapshot();
       } catch (error) {
         this.state.session = session;
         session.status = 'unknown'; session.message = `Restoration could not be confirmed: ${error.message}`;
@@ -459,14 +520,15 @@ export class Controller extends EventEmitter {
   async sessionEnded({ deviceId, sessionId, error, retry = true }) {
     const current = this.state.session;
     if (current?.deviceId !== deviceId || (sessionId && sessionId !== current.id) || current.status === 'stopping') return;
-    const wasLive = ['active', 'applying', 'reconnecting'].includes(current.status);
-    this.pauseRouteMotion('Connection interrupted. Resume the route after this phone reconnects.');
-    this.stopDrift();
+    const wasLive = ['active', 'applying', 'reconnecting'].includes(current.status), wasActive = current.status === 'active';
     if (!retry) this.resumeSessionId = null;
+    this.pauseRouteMotion('Connection interrupted.', this.canResume(current));
+    this.stopDrift();
     current.autoReconnect = this.canResume(current);
     current.status = current.autoReconnect ? 'waiting' : 'unknown';
     current.message = error || 'The device connection ended.';
     if (current.autoReconnect) current.message += ' Wraith will reconnect this phone and resume the selected location.';
+    if (wasActive) this.noteDrop();
     if (wasLive && !this.suspended) this.alert('attention', 'Phone needs attention', current.message);
     this.retryAt = 0;
     try { await this.persist(); } catch { this.state.warning = 'Could not save session recovery state.'; }
@@ -485,6 +547,7 @@ export class Controller extends EventEmitter {
     this.resumeSessionId = current.id;
     this.deviceMisses.delete(current.deviceId);
     this.retryAt = 0; this.retryAttempts = 0;
+    this.health.started(this.now()); this.reviewHealth();
   }
   locationRefreshed({ deviceId, sessionId, latitude, longitude, refreshedAt, refreshCount, refreshIntervalMs, source }) {
     const current = this.state.session;
@@ -497,6 +560,7 @@ export class Controller extends EventEmitter {
     current.refreshSource = source || (current.platform === 'ios' ? 'command-ack' : 'helper-readback');
     current.refreshIntervalMs = refreshIntervalMs || current.refreshIntervalMs;
     this.deviceMisses.delete(current.deviceId);
+    this.noteAnswer(current);
     // Keep one-second acknowledgements in memory; journal only intent/state transitions.
     this.notify();
   }
@@ -575,7 +639,8 @@ export class Controller extends EventEmitter {
     // Older callers without options keep the original constant 45 mph playback.
     const realistic = input.realistic ?? false;
     const guarded = this.guarded();
-    if (guarded && mode === 'fly' && !realistic) throw new Error('Turn on Realistic motion for flights, or turn off Travel guardrails in Settings.');
+    if (mode === 'fly' && route.distanceMeters < MIN_FLIGHT_METERS) throw new Error(`This track is too short to fly. Flights must be at least ${MIN_FLIGHT_METERS / 1000} km, so choose another travel mode.`);
+    if (guarded && mode === 'fly' && !realistic) throw new Error('Turn on Realistic motion for flights, or turn off Keep travel believable in Settings.');
     let topSpeedMph = clampSpeedMph(mode, input.topSpeedMph ?? (realistic ? MODES[mode].defaultMph : CONSTANT_SPEED_MPH));
     if (guarded) topSpeedMph = guardSpeedMph(mode, topSpeedMph);
     const options = { mode, realistic, topSpeedMph };
@@ -584,11 +649,11 @@ export class Controller extends EventEmitter {
   guarded() { return this.state.preferences.travelGuardrails !== false; }
   wanderPace(mph) { const pace = clampSpeedMph('walk', mph); return this.guarded() ? guardSpeedMph('walk', pace) : pace; }
   // With guardrails on, a phone that holds a location only travels to a far place; it never jumps.
-  assertNoJump(deviceId, target) {
+  assertNoJump(deviceId, target, advice = 'Choose New route from here to travel there') {
     const session = this.state.session;
     if (!this.guarded() || session?.status !== 'active' || session.deviceId !== deviceId || !Number.isFinite(session.latitude)) return;
     const meters = distanceBetween([session.longitude, session.latitude], [target.longitude, target.latitude]);
-    if (meters > JUMP_WARN_METERS) throw new Error(`That would jump your phone ${(meters / 1609.344).toFixed(1)} miles at once. Choose New route from here to travel there, or turn off Travel guardrails in Settings.`);
+    if (meters > JUMP_WARN_METERS) throw new Error(`That would jump your phone ${(meters / 1609.344).toFixed(1)} miles at once. ${advice}, or turn off Keep travel believable in Settings.`);
   }
   routeRunningMessage(route = this.state.route) {
     if (route?.kind === 'wander') return route.phase === 'walking' ? 'Walking to a new spot in the wander area. Sending a location every second.' : 'Lingering for a moment before the next walk.';
@@ -601,7 +666,8 @@ export class Controller extends EventEmitter {
     if (!route || route.id !== routeId) throw new Error('Plan the route before starting.');
     if (this.routeLocked()) throw new Error('Restore real location before starting another route, or wait for this one to arrive.');
     const options = this.routeOptions(route, { realistic, topSpeedMph, mode, gateMinutes });
-    this.assertNoJump(deviceId, pointAlong(this.routePath, 0));
+    const gate = route.profile?.flights?.[0]?.departure;
+    this.assertNoJump(deviceId, pointAlong(this.routePath, 0), gate ? `This flight leaves from ${gate.gate ? `gate ${gate.gate} at ` : ''}${gate.airport}. Drive or walk there first` : undefined);
     const motion = createMotion(this.routePath, route.profile, { ...options, random: this.random });
     this.wander = null;
     // Set before the first command so a failed start can still be resumed.
@@ -622,14 +688,35 @@ export class Controller extends EventEmitter {
     if (route.status === 'running') route.message = this.routeRunningMessage();
     this.notify(); return this.snapshot();
   }
-  pauseRouteMotion(message = 'Paused. Your phone holds the last route location.') {
+  // Turning guardrails on applies to a trip in progress, not only to the next one.
+  guardCurrentSpeed() {
+    const route = this.state.route;
+    if (!this.routeLocked()) return;
+    const topSpeedMph = guardSpeedMph(route.mode, route.topSpeedMph);
+    if (topSpeedMph === route.topSpeedMph) return;
+    route.topSpeedMph = topSpeedMph;
+    this.motion?.setOptions({ topSpeedMph });
+    if (route.kind !== 'wander') route.remainingSeconds = this.motion.remainingSeconds();
+    if (route.status === 'running') route.message = this.routeRunningMessage();
+  }
+  // `automatic` marks a pause the user didn't ask for, which may end by itself.
+  pauseRouteMotion(message = 'Paused. Your phone holds the last route location.', automatic = false) {
     clearTimeout(this.routeTimer); this.routeTimer = null;
-    if (this.state.route && ['running', 'starting'].includes(this.state.route.status)) {
-      this.state.route.status = 'paused'; this.state.route.message = message;
-    }
+    const route = this.state.route;
+    if (!route || !['running', 'starting'].includes(route.status)) return;
+    const autoResume = automatic && route.status === 'running' && this.state.preferences.autoResume !== false;
+    const next = autoResume ? ` ${this.tripName()} continues from this point once your phone answers steadily.` : automatic ? ' Press Resume when your phone is connected.' : '';
+    Object.assign(route, { status: 'paused', message: message + next, autoResume, pausedAt: this.now(), pauseAlerted: false });
+    this.health.onTime = 0;
+  }
+  // Also turns an automatic pause into one that waits for Resume.
+  holdRoute() { this.pauseRouteMotion(); this.stopWaitingToResume(); }
+  stopWaitingToResume() {
+    const route = this.state.route;
+    if (route?.autoResume) { route.autoResume = false; route.message = 'Paused. Press Resume when you want to continue.'; }
   }
   async pauseRoute() {
-    this.pauseRouteMotion(); this.notify();
+    this.holdRoute(); this.notify();
     if (this.routeUpdate) await this.routeUpdate;
     await this.sendStandstill();
     await this.persist(); this.notify(); return this.snapshot();
@@ -652,9 +739,7 @@ export class Controller extends EventEmitter {
           await this.sessionEnded({ deviceId: current.deviceId, sessionId: current.id, error: error.message }); throw error;
         }
       }
-      route.status = 'running'; route.message = this.routeRunningMessage();
-      this.motion?.halt();
-      this.routeStepAt = this.clock(); this.scheduleRouteTick();
+      this.continueRoute({ fromStandstill: true });
     });
   }
   // What an Android phone can report besides coordinates. iPhones accept coordinates only.
@@ -684,14 +769,15 @@ export class Controller extends EventEmitter {
     if (this.routeUpdate || route?.status !== 'running') return;
     if (this.state.busy) { this.scheduleRouteTick(100); return; }
     if (this.suspended || this.closing || current?.status !== 'active' || current.deviceId !== route.deviceId) {
-      this.pauseRouteMotion('Connection interrupted. Reconnect this phone before resuming.'); this.notify(); return;
+      this.pauseRouteMotion('Connection interrupted.', true); this.notify(); return;
     }
     const started = this.clock(), elapsed = started - this.routeStepAt;
     if (elapsed < 1000) { this.scheduleRouteTick(1000 - elapsed); return; }
     if (elapsed > 2000) {
-      await this.pauseRoute(); this.state.route.message = 'Updates fell behind. Resume when the computer and phone connection are ready.';
-      this.alert('autoPaused', 'Route paused', 'Location updates fell behind, so Wraith paused the route. Resume it when the connection is ready.');
-      this.notify(); return;
+      this.pauseRouteMotion('Updates fell behind.', true);
+      route.pauseAlerted = true;
+      this.alert('autoPaused', `${this.tripName()} paused`, `Location updates fell behind. ${route.autoResume ? 'It continues once your phone answers steadily.' : 'Resume it when the connection is ready.'}`);
+      this.notify(); await this.sendStandstill(); await this.persist(); return;
     }
     this.routeStepAt = started;
     let slow = false;
@@ -719,6 +805,7 @@ export class Controller extends EventEmitter {
         current.lastRefreshAt = result?.refreshedAt || new Date(this.now()).toISOString();
         current.refreshCount = (current.refreshCount || 0) + 1;
         current.refreshIntervalMs = 1000; current.refreshSource = 'command-ack';
+        this.noteAnswer(current);
         if (route.kind !== 'wander' && distance >= route.distanceMeters) {
           route.status = 'completed'; route.speedMph = 0; route.waiting = false;
           route.message = 'Arrived. Your phone holds the destination. Plan another route, set a fixed location, or restore real location.';
@@ -728,13 +815,13 @@ export class Controller extends EventEmitter {
           this.alert('arrived', 'Route arrived', `Your phone reached ${this.plannedRoute?.waypoints?.at(-1)?.label || 'the destination'} and is holding it there.`);
         } else if (this.clock() - started >= 1000) {
           slow = true;
-          this.pauseRouteMotion('Location updates are taking longer than a second. Check the connection, then resume.');
-          this.alert('autoPaused', 'Route paused', 'Location updates are taking longer than a second, so Wraith paused the route.');
+          this.pauseRouteMotion('Location updates are taking longer than a second.', true);
+          if (!route.autoResume) this.alert('autoPaused', `${this.tripName()} paused`, 'Location updates are taking longer than a second. Resume when the connection is ready.');
           await this.persist();
         }
         this.notify();
       } catch (error) {
-        await this.sessionEnded({ deviceId: current.deviceId, sessionId: current.id, error: `Route paused: ${error.message}` });
+        await this.sessionEnded({ deviceId: current.deviceId, sessionId: current.id, error: `${this.tripName()} paused: ${error.message}` });
       }
     };
     this.routeUpdate = operation();
@@ -791,6 +878,7 @@ export class Controller extends EventEmitter {
         if (this.state.session !== current || current.status !== 'active' || !stillWanted()) return;
         current.lastRefreshAt = result?.refreshedAt || new Date(this.now()).toISOString();
         current.refreshCount = (current.refreshCount || 0) + 1;
+        this.noteAnswer(current);
         this.notify();
       } catch (error) {
         await this.sessionEnded({ deviceId: current.deviceId, sessionId: current.id, error: `Location updates stopped: ${error.message}` });
@@ -803,7 +891,7 @@ export class Controller extends EventEmitter {
   // lingering at each one. Legs are planned while the previous spot lingers.
   async startWander({ deviceId, latitude, longitude, radiusMeters, topSpeedMph } = {}) {
     const center = place({ latitude, longitude, label: 'Wander area' });
-    if (!Number.isFinite(radiusMeters) || radiusMeters < 50 || radiusMeters > 3000) throw new Error('Choose a wander radius between 50 m and 3 km.');
+    if (!Number.isFinite(radiusMeters) || radiusMeters < WANDER_RADIUS_METERS.min || radiusMeters > WANDER_RADIUS_METERS.max) throw new Error('Choose a wander radius between 50 m and 2 km.');
     if (topSpeedMph != null && !Number.isFinite(topSpeedMph)) throw new Error('Invalid walking speed.');
     if (this.routeLocked()) throw new Error('Restore real location before wandering, or wait for the route to arrive.');
     this.assertNoJump(deviceId, center);
@@ -889,9 +977,11 @@ export class Controller extends EventEmitter {
     }
     return point;
   }
-  async saveRoute({ name } = {}) {
+  async saveRoute({ name, mode } = {}) {
     if (!this.library) throw new Error('Saved routes are unavailable.');
     if (!this.plannedRoute) throw new Error('Plan or import a route first.');
+    // A recorded track plays in whichever mode is chosen, so save it with that one.
+    if (this.plannedRoute.provider === 'gpx' && MODES[mode]) this.plannedRoute = { ...this.plannedRoute, mode };
     const record = await this.library.save(this.plannedRoute, name || this.plannedRoute.name || `Route to ${this.plannedRoute.waypoints.at(-1).label}`);
     this.plannedRoute = { ...this.plannedRoute, name: record.name };
     this.state.savedRoutes = this.library.list();
@@ -946,6 +1036,11 @@ export class Controller extends EventEmitter {
       if (typeof input.restoreOnQuit !== 'boolean') throw new Error('Invalid quit preference.');
       this.state.preferences.restoreOnQuit = input.restoreOnQuit;
     }
+    if (input.autoResume != null) {
+      if (typeof input.autoResume !== 'boolean') throw new Error('Invalid route resume preference.');
+      this.state.preferences.autoResume = input.autoResume;
+      if (!input.autoResume) this.stopWaitingToResume();
+    }
     if (input.geocoderUrl != null) this.state.preferences.geocoderUrl = geocoderUrl(text(input.geocoderUrl));
     if (input.onboardingComplete != null) {
       if (typeof input.onboardingComplete !== 'boolean') throw new Error('Invalid onboarding preference.');
@@ -997,9 +1092,14 @@ export class Controller extends EventEmitter {
       if (!Number.isFinite(input.gateMinutes)) throw new Error('Invalid gate wait.');
       this.state.preferences.gateMinutes = clampGateMinutes(input.gateMinutes);
     }
+    if (input.wanderRadius != null) {
+      if (!Number.isFinite(input.wanderRadius)) throw new Error('Invalid wander radius.');
+      this.state.preferences.wanderRadius = Math.min(WANDER_RADIUS_METERS.max, Math.max(WANDER_RADIUS_METERS.min, input.wanderRadius));
+    }
     if (input.travelGuardrails != null) {
       if (typeof input.travelGuardrails !== 'boolean') throw new Error('Invalid travel guardrails setting.');
       this.state.preferences.travelGuardrails = input.travelGuardrails;
+      if (input.travelGuardrails) this.guardCurrentSpeed();
     }
     if (input.dismissWifiPrompt != null) {
       if (typeof input.dismissWifiPrompt !== 'string' || input.dismissWifiPrompt.length > 200) throw new Error('Invalid phone.');
