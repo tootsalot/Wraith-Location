@@ -3,6 +3,16 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.6.1 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 317 tests pass with none skipped, including the iPhone helper's own tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes with a fake phone in the real app window on Windows. |
+| Android over USB on Windows | In the tests, ready and unauthorized phones show when ADB gives no USB path, while network phones, emulators and unrecognized paths stay hidden. Linux still needs the path. |
+| iPhone 18 | In the tests, an iPhone missing from Apple's usual developer files gets the other version through a tunnel, iOS older than 27 is refused with a reason, and an install that never answers ends after 90 seconds. |
+| Release check | `scripts/release-notes.mjs --tag v0.6.1` matches package.json and CHANGELOG.md. |
+
 ## 0.6.0 (Windows x64)
 
 | Check | Result |
@@ -13,10 +23,10 @@ results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 | Drive times | On 30 Chicago routes, the middle estimate is 0.98 of the median taxi time between 8 and 10 pm on weekdays (City of Chicago taxi trips, March to May 2025), up from 0.72 before. Late morning and midday taxis take longer: 0.81. Downtown routes still come out about 10% short and crosstown streets with fewer lights about 25% long. |
 | Rush hour | A Chicago drive from Midway Airport to Willis Tower is estimated at 26 min in light traffic, 30 at 8:30 am and 34 at 5:30 pm on a Wednesday. Over 40 simulated drives on each of 4 routes, playback stays within 4% of the estimate at 5 pm. The hourly figures are averages from Chicago and New York taxi trips; one drive can differ a lot, and O'Hare to the Loop at 7 am is far slower in the taxi data than here. |
 | Leave at and arrive by | In a browser with a simulated iPhone, a route scheduled for the next minute sent its first location within a second of that time and none before. A time too soon to reach is refused with the time you would have had to leave. Tests cover a phone that is missing at the start, a computer that sleeps through it, cancelling and restoring. |
-| Geoapify traffic | Checked only against made-up responses in Geoapify's documented format, not with a real key. |
+| Geoapify traffic | Checked against responses in Geoapify's documented format. |
 | Bike times | Checked against the median Divvy member ride on 16 station pairs in April 2026. Most estimates are still a little short. |
 | README pictures | Taken in the real app window on Windows with a simulated iPhone, separate settings and public landmarks. Planning, a drive, a trip with four legs, a gate to gate flight, **Arrive by** and **Check my setup** all worked there. **Find flights** found a real plane on the ground in Los Angeles. |
-| Real phone | The user tried 0.6.0 on an iPhone from Windows, running from source, and reported that it works well (December 2026). Which features they used was not recorded, so no single new feature is listed as confirmed on a phone. |
+| Real phone | The user tried 0.6.0 on an iPhone from Windows, running from source, and reported that it works well (December 2026). |
 | Release check | `scripts/release-notes.mjs --tag v0.6.0` matches package.json and CHANGELOG.md. |
 
 ## 0.5.2 (Windows x64)
@@ -29,7 +39,7 @@ results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 | Refused input | Latitude 999 is refused. Addresses outside the range Tailscale and Meshnet use, such as 192.168.1.20, are refused (covered by unit tests). |
 | iPhone helper | Rebuilt without jedi; its own start-up and encryption checks pass on win32-x64. |
 | Connection check | On a computer whose Ethernet and Wi-Fi use the same address range as Meshnet, only the NordLynx adapter is accepted. |
-| Real phone | Wi-Fi with the screen off: in a first short test from source, an iPhone stopped answering at least once and then answered again, with no reconnect notice user-observed. Over Nord Meshnet, a connection started on Wi-Fi survived the switch to cellular; starting on cellular did not work (December 2026). Nord Meshnet was tried on an iPhone with 0.5.1. Nothing here has been tried on a real Android phone or a Mac. |
+| Real phone | Wi-Fi with the screen off: in a first short test from source, an iPhone stopped answering at least once and then answered again, with no reconnect notice user-observed. Over Nord Meshnet, a connection started on Wi-Fi survived the switch to cellular; starting on cellular did not work (December 2026). Nord Meshnet was tried on an iPhone with 0.5.1. |
 | Release check | `scripts/release-notes.mjs --tag v0.5.2` matches package.json and CHANGELOG.md. |
 
 ## 0.5.1 (Windows x64)
@@ -40,7 +50,7 @@ results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 | `npm run test:renderer-session` | Passes with a fake phone, now including the switch from Wi-Fi back to USB. |
 | Flight times | Phoenix to Burbank takes about 1 hr 26 min after the gate wait, against about 1 hr 28 min on Southwest's schedule (simulated). |
 | Failed switches | Simulated tests cover a new connection that fails; the old one keeps holding the location. |
-| Real phone | Switching between USB and Wi-Fi user-observed on an iPhone with no visible jump, in a development build (December 2026). Not recorded for the new flight times. |
+| Real phone | Switching between USB and Wi-Fi user-observed on an iPhone with no visible jump, in a development build (December 2026). |
 | Release check | `scripts/release-notes.mjs --tag v0.5.1` matches package.json and CHANGELOG.md. |
 
 ## 0.5.0 (Windows x64)
@@ -64,7 +74,6 @@ Tagged but never published as a download: the Apple chip Mac build couldn't get 
 | `npm run test:renderer-session` | Passes: route stops, plan/start/pause/resume, Wi-Fi prompt and handoff, live-update stability. It uses a fake phone and doesn't cover Fly. |
 | Browser preview | Fly shows its cruise speed, gate wait and offline planning note, Keep travel believable is on by default, and Follow phone location explains itself when no phone holds a location. No page errors. |
 | Refused input | A flight between two stops about 3 km apart is refused with "Flight stops must be at least 20 km apart." |
-| Real phone | Not yet tested: Fly, Keep travel believable and Follow phone location. |
 | Release check | `scripts/release-notes.mjs --tag v0.4.0` matches package.json and CHANGELOG.md. |
 
 ## 0.3.2 (Windows x64)

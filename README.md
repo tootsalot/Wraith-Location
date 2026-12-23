@@ -7,33 +7,29 @@ Windows, macOS and Linux.
 
 ![Wraith in dark mode, driving from Union Station to Navy Pier in Chicago at 28 mph in a 30 zone, with the arrival time in the playback bar](docs/images/wraith-route-dark.png)
 
-**[Download Wraith 0.6.0](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
+**[Download Wraith 0.6.1](https://github.com/tootsalot/Wraith-Location/releases/latest)** for Windows, Mac or Linux, then follow the
 [setup guide](SETUP.md) to connect your phone.
 
 Wraith is free software under the GNU GPL v3 or later.
 
 ## Install
 
-**Windows 10 or 11 (64-bit):** download `Wraith-0.6.0-win-x64.exe` from the
+**Windows 10 or 11 (64-bit):** download `Wraith-0.6.1-win-x64.exe` from the
 [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest) and run it. The
 installer isn't code-signed yet, so Windows SmartScreen may warn you; choose
 **More info → Run anyway** if you trust the download. Each release lists a SHA-256
 checksum you can compare against.
 
-**macOS:** download `Wraith-0.6.0-mac-arm64.dmg` for a Mac with an Apple chip, or
-`Wraith-0.6.0-mac-x64.dmg` for an Intel Mac. GitHub is short of the machines that build the
+**macOS:** download `Wraith-0.6.1-mac-arm64.dmg` for a Mac with an Apple chip, or
+`Wraith-0.6.1-mac-x64.dmg` for an Intel Mac. GitHub is short of the machines that build the
 Apple chip installer, so a new release may get it later than the others; until then, use the
 one from an [earlier release](https://github.com/tootsalot/Wraith-Location/releases).
 Neither is signed or notarized; if macOS blocks it, use **System Settings → Privacy &
 Security → Open Anyway**.
 
-**Linux (64-bit):** install `Wraith-0.6.0-linux-amd64.deb` on Ubuntu or Debian, or run
-`Wraith-0.6.0-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
+**Linux (64-bit):** install `Wraith-0.6.1-linux-amd64.deb` on Ubuntu or Debian, or run
+`Wraith-0.6.1-linux-x86_64.AppImage` elsewhere. See the [setup guide](SETUP.md#download-and-open)
 for details.
-
-Linux builds are untested on real phones, and so are Mac builds since 0.1.5. No Android phone
-has been tested yet from any computer. Please
-[open an issue](https://github.com/tootsalot/Wraith-Location/issues) with what works.
 
 The app includes everything it needs to talk to phones. You don't need Python,
 Node.js, Android Studio or an account.
@@ -105,8 +101,7 @@ apps work out your speed from how far you move, and the phone's altitude, motion
 sensors and its own flag for simulated locations stay as they are. An Android phone also
 gets your speed, direction and accuracy, plus an approximate altitude in the air (none on the
 ground, where Wraith doesn't know the elevation). Android still marks the location as
-simulated, and this hasn't been tested on a real Android phone yet. Wraith can't
-promise how any app labels the trip.
+simulated. Wraith can't promise how any app labels the trip.
 
 ### Follow a real flight
 
@@ -114,8 +109,7 @@ On a **Fly** route, turn on **Follow a real flight** and pick a plane, or type a
 Your phone waits at the gate until the plane takes off, then flies its actual path a few minutes
 behind it and lands where it lands. It needs one flight between two airports Wraith has maps
 for, and the internet the whole way. Positions come from volunteers' receivers through
-[adsb.lol](https://www.adsb.lol), with no account or key. This hasn't been confirmed on a real
-phone yet. See [Follow a real flight](SETUP.md#follow-a-real-flight) for the steps and limits.
+[adsb.lol](https://www.adsb.lol), with no account or key. See [Follow a real flight](SETUP.md#follow-a-real-flight) for the steps and limits.
 
 ![Follow a real flight turned on for a route from Los Angeles to Seattle, with flight UA684 found on the ground](docs/images/wraith-real-flight-dark.png)
 
@@ -130,7 +124,7 @@ walks to and from the car. See [Plan a trip](SETUP.md#plan-a-trip) for the steps
 ![A trip in Chicago and Seattle that walks, stays 20 minutes, drives, flies and drives again, partway through its flight](docs/images/wraith-trip-light.png)
 
 If Wraith closes partway through a route or trip, it offers to continue the next time you open
-it. This hasn't been confirmed on a real phone yet.
+it.
 
 ### Leave at or arrive by
 
@@ -138,8 +132,7 @@ Above **Start route**, choose **Now**, **Leave at** or **Arrive by** and a time 
 hours. With **Arrive by**, Wraith works out when to leave, including the traffic it expects.
 It can't be used with a real flight, because the plane decides when you arrive.
 Leave Wraith open, the computer awake and the phone connected. If the phone isn't ready within
-2 minutes of the start, Wraith warns you and doesn't start late. This hasn't been confirmed on
-a real phone yet.
+2 minutes of the start, Wraith warns you and doesn't start late.
 
 ![Arrive by set to 10:05 PM for a drive to Navy Pier, which leaves at 9:53 PM](docs/images/wraith-arrive-by-light.png)
 
@@ -210,8 +203,7 @@ pair without a cable.
 If your Wi-Fi keeps devices apart, as many apartment and campus networks do, use
 [Tailscale or Nord Meshnet](SETUP.md#iphone-over-tailscale-or-nord-meshnet-experimental)
 (experimental). The iPhone still has to be on Wi-Fi to connect; it can't start on cellular.
-[Android can use Tailscale too](SETUP.md#android-over-tailscale-experimental), not yet tested
-on a real Android phone.
+[Android can use Tailscale too](SETUP.md#android-over-tailscale-experimental).
 
 If something doesn't connect, choose **Check my setup** in the connection panel. It looks for
 the usual mistakes, such as saving the computer's address instead of the phone's, Meshnet

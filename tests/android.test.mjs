@@ -8,7 +8,7 @@ import {Controller} from '../backend/controller.mjs';
 import {defaults} from '../backend/store.mjs';
 
 const phone = {id: 'android:USB123', serial: 'USB123', platform: 'android'};
-function rig({devices = 'USB123 device usb:1-2 product:test model:Pixel_8 transport_id:1', override, installed = true, permitted = true, stopExitCode = 0} = {}) {
+function rig({devices = 'USB123 device usb:1-2 product:test model:Pixel_8 transport_id:1', override, installed = true, permitted = true, stopExitCode = 0, platform = 'linux'} = {}) {
   const calls = [];
   let running = false, trackerRunning = false, latitude = 0, longitude = 0;
   const runner = async (file, args) => {
@@ -46,7 +46,7 @@ function rig({devices = 'USB123 device usb:1-2 product:test model:Pixel_8 transp
     else if (!command.includes('pm grant') && !command.includes('appops set')) throw new Error(`Unexpected command: ${command}`);
     return {stdout, stderr: '', code: 0};
   };
-  return {adapter: new AndroidAdapter({runner}), calls};
+  return {adapter: new AndroidAdapter({runner, platform}), calls};
 }
 
 test('transport parsing excludes emulator, IPv4, IPv6 and ADB Wi-Fi names', () => {
@@ -57,6 +57,17 @@ test('transport parsing excludes emulator, IPv4, IPv6 and ADB Wi-Fi names', () =
 test('USB path evidence is required even for a normal-looking serial', async () => {
   const {adapter} = rig({devices: 'USB123 device model:Pixel\nLOOKS_USB device model:Remote', override: args => args.includes('get-devpath') ? {stdout: args[1] === 'USB123' ? 'usb:123\n' : 'unknown\n'} : null});
   assert.deepEqual((await adapter.list()).map(device => device.serial), ['USB123']);
+});
+
+test('Windows shows USB phones that ADB reports without a USB path', async () => {
+  const devices = 'READY1 device model:Pixel\nWAITING1 unauthorized transport_id:2\nODD1 device model:Other\n192.168.1.4:5555 device\nadb-123-aaa._adb-tls-connect._tcp device\nemulator-5554 device';
+  const override = args => !args.includes('get-devpath') ? null
+    : args[1] === 'WAITING1' ? {stdout: '', stderr: 'error: device unauthorized.', code: 1}
+      : {stdout: args[1] === 'ODD1' ? 'something-else\n' : 'unknown\n'};
+  const windows = rig({devices, override, platform: 'win32'}).adapter;
+  assert.deepEqual((await windows.list()).map(({serial, state}) => [serial, state]), [['READY1', 'ready'], ['WAITING1', 'unauthorized']]);
+  assert.equal(windows.successor('usb').platform, 'win32');
+  assert.deepEqual(await rig({devices, override}).adapter.list(), []);
 });
 
 test('unauthorized USB phones are visible without permission or package reads', async () => {

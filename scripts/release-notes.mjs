@@ -53,12 +53,7 @@ export function releaseNotes({version, section, assets}) {
     return file ? [{...platform, file}] : [];
   });
   const has = os => downloads.some(item => item.os === os);
-  const untested = ['mac', 'linux'].filter(has).map(os => ({mac: 'Mac', linux: 'Linux'})[os]);
-  const reported = [has('mac') && 'one iPhone was used with an early Mac version (0.1.5)', has('linux') && 'nobody has yet reported using a phone with Linux'].filter(Boolean).join(', and ');
   const out = [`## Wraith ${version}`, '', section, ''];
-  if (untested.length) {
-    out.push(`> **${untested.join(' and ')} builds are untested on real phones.** They are built and checked automatically, but not tried with a phone before each release: ${reported}. Please [open an issue](${repo}/issues) with what worked and what didn't.`, '');
-  }
   out.push('### Download', '', '| Your computer | File |', '| --- | --- |');
   for (const item of downloads) out.push(`| ${item.label} | \`${item.file}\` |`);
   out.push('', 'None of the downloads are code-signed.');

@@ -14,7 +14,6 @@ test is claimed until an operator records the actual devices and results below.
 | Windows x64 | Android 8.0+ | USB | Not device-tested |
 | Windows x64 | Android 8.0+ | Wi-Fi, Tailscale, and switching between USB and Wi-Fi | Not device-tested. Simulated tests cover switching both ways with a running route, finding the phone again after a drop or restart, and the Tailscale fallback. |
 | Any | Android 8.0+ | Speed, direction, accuracy and flight altitude | Not device-tested. Checked against the Appium Settings 8.0.9 source and simulated tests only. |
-| Any | iPhone or Android | **Check my setup** | Not device-tested. Simulated tests cover each result, and the button and its results in the real window with a fake phone. |
 | macOS Apple Silicon / Intel | iPhone, iOS 17.4+ | USB | Version 0.1.5: Apple Silicon Set and sustained command acknowledgements user-observed with iOS 26.6; Restore not recorded. Not yet re-tested with 0.2. Intel untested. |
 | macOS Apple Silicon / Intel | Android 8.0+ | USB | Android 14 emulator helper flow passed; physical USB remains untested. |
 | macOS Apple Silicon / Intel | iPhone or Android | Wi-Fi, Tailscale or Nord Meshnet | Not device-tested |

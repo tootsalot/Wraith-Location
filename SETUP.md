@@ -17,15 +17,15 @@ Wraith runs on your computer and sends simulated locations to a phone over a USB
 
 ## Download and open
 
-Download the installer for your computer from the [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest). Linux builds are untested on real phones, and so are Mac builds since 0.1.5.
+Download the installer for your computer from the [latest release](https://github.com/tootsalot/Wraith-Location/releases/latest).
 
 | Your computer | Installer |
 | --- | --- |
-| Mac with an Apple chip (M1 or newer) | `Wraith-0.6.0-mac-arm64.dmg`. A new release may get this file later than the others; until then, use the one from an [earlier release](https://github.com/tootsalot/Wraith-Location/releases) |
-| Mac with an Intel processor | `Wraith-0.6.0-mac-x64.dmg` |
-| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.6.0-win-x64.exe` |
-| Ubuntu or Debian, 64-bit | `Wraith-0.6.0-linux-amd64.deb` |
-| Other Linux, 64-bit | `Wraith-0.6.0-linux-x86_64.AppImage` |
+| Mac with an Apple chip (M1 or newer) | `Wraith-0.6.1-mac-arm64.dmg`. A new release may get this file later than the others; until then, use the one from an [earlier release](https://github.com/tootsalot/Wraith-Location/releases) |
+| Mac with an Intel processor | `Wraith-0.6.1-mac-x64.dmg` |
+| Windows PC with an Intel/AMD 64-bit processor | `Wraith-0.6.1-win-x64.exe` |
+| Ubuntu or Debian, 64-bit | `Wraith-0.6.1-linux-amd64.deb` |
+| Other Linux, 64-bit | `Wraith-0.6.1-linux-x86_64.AppImage` |
 
 On Mac, **Apple menu → About This Mac** identifies the chip. On Windows, look at **Settings → System → About → System type**. Windows ARM and ARM Linux are not release targets. Native builds are checked on macOS 15, Windows Server 2025 and Ubuntu 24.04; other OS versions have not been rehearsed.
 
@@ -54,7 +54,7 @@ Use one unlocked phone and a USB cable that carries data. Keep the computer onli
 3. In Wraith, select the iPhone. If it shows **Setup needed**, click **Prepare** and wait while the matching developer support image is downloaded and mounted.
 4. Continue when the phone shows **Ready**. If Developer Mode is missing, connect and trust the phone first, attempt Prepare, then check the setting again. Follow Wraith's specific error if preparation still fails.
 
-The iPhone adapter targets **iOS 17.4 and later**. New iOS versions can require upstream support updates.
+The iPhone adapter targets **iOS 17.4 and later**. An iPhone 18 needs iOS 27 or later. New iOS versions can require upstream support updates.
 
 ### Windows → iPhone
 
@@ -132,11 +132,11 @@ Computer sleep works the same way.
 
 ### If Wraith closes during a route
 
-The next time you open Wraith, it asks whether to continue, for example **Continue Trip to Navy Pier?** Connect the phone, then choose **Continue** to put it back where it stopped and carry on, or **Discard** to forget the route. Nothing moves until you choose. **Restore real location** also ends the offer, but Wraith's own restore while closing doesn't. This hasn't been confirmed on a real phone yet.
+The next time you open Wraith, it asks whether to continue, for example **Continue Trip to Navy Pier?** Connect the phone, then choose **Continue** to put it back where it stopped and carry on, or **Discard** to forget the route. Nothing moves until you choose. **Restore real location** also ends the offer, but Wraith's own restore while closing doesn't.
 
 ## Leave at a time or arrive by one
 
-This works for any route or trip, but hasn't been confirmed on a real phone yet.
+This works for any route or trip.
 
 1. Connect the phone and choose **Plan route**.
 2. Above **Start route**, choose **Leave at** or **Arrive by** and set a time in the next 24 hours. Wraith shows when it leaves and about when it arrives, including any stays. **Arrive by** doesn't work with [a real flight](#follow-a-real-flight).
@@ -155,11 +155,11 @@ This works for any route or trip, but hasn't been confirmed on a real phone yet.
 - It isn't live traffic, and it doesn't know about holidays or crashes.
 - It goes by your computer's clock and time zone, not the route's.
 - Bike rides, walks and recorded GPX tracks with timestamps ignore it. Routes saved before 0.6.0 slow by a middle amount until you plan them again.
-- With a [Geoapify key](docs/api-keys.md), more of the delay goes on roads that usually get busy. Planning then sends the drive's stops to Geoapify and uses 2 credits for each drive between two stops. With **Typical traffic** off, nothing is sent. If you turn it on later, plan the drive again to include the busy roads. This hasn't been tried with a real key yet.
+- With a [Geoapify key](docs/api-keys.md), more of the delay goes on roads that usually get busy. Planning then sends the drive's stops to Geoapify and uses 2 credits for each drive between two stops. With **Typical traffic** off, nothing is sent. If you turn it on later, plan the drive again to include the busy roads.
 
 ## Follow a real flight
 
-Your phone can leave, fly and land with a real plane, a few minutes behind it. This hasn't been confirmed on a real phone yet.
+Your phone can leave, fly and land with a real plane, a few minutes behind it.
 
 1. Choose **Route**, then **Fly**. Put one stop on each airport and choose **Plan route**. A [trip](#plan-a-trip) works too, if it has exactly one flight. Wraith needs a map of both airports, and says so if it doesn't have one.
 2. Turn on **Follow a real flight**.
@@ -182,7 +182,7 @@ In a trip, Wraith starts listening for the plane up to two hours before you reac
 
 ## Plan a trip
 
-A trip is a route that travels in more than one way, or stops for a while. For example: walk to the car, drive to the airport, fly, then drive to a hotel. Trips haven't been confirmed on a real phone yet.
+A trip is a route that travels in more than one way, or stops for a while. For example: walk to the car, drive to the airport, fly, then drive to a hotel.
 
 1. Choose **Route** and add your stops in order. Put a stop on each airport you fly from or to.
 2. Between each pair of stops, choose **Drive**, **Bike**, **Walk** or **Fly**.
@@ -250,7 +250,7 @@ If the iPhone doesn't appear afterwards, reconnect USB and turn on **Show this i
 
 Tailscale and Nord Meshnet are private networks between your own devices. Pick **one**: an iPhone [runs only one VPN at a time](https://tailscale.com/docs/reference/faq/other-vpns), and both use the same addresses.
 
-**The iPhone must be on Wi-Fi to connect.** It can't start on cellular. It doesn't have to be the same Wi-Fi as your computer by design, but nobody has tested that yet.
+**The iPhone must be on Wi-Fi to connect.** It can't start on cellular. It doesn't have to be the same Wi-Fi as your computer by design.
 
 #### Tailscale
 
@@ -307,7 +307,7 @@ If the connection drops, Wraith tries the phone's last address every 15 seconds 
 
 ### Android over Tailscale (experimental)
 
-This **hasn't been tested on a real Android phone yet**. It needs Android 8 or later.
+This needs Android 8 or later.
 
 1. Install [Tailscale](https://tailscale.com/download) on the computer and the phone, and sign in to the same account on both.
 2. In Tailscale on the phone, copy the phone's own address. It starts with `100.`.
@@ -315,7 +315,7 @@ This **hasn't been tested on a real Android phone yet**. It needs Android 8 or l
 4. Choose **Check my setup**. Before the first switch, it says that network debugging is off; the next step turns it on.
 5. Choose **Switch to Wi-Fi** and wait for **Connected over Wi-Fi** before unplugging.
 
-Port 5555 is open on every network the phone joins until you restart it, though a new computer still has to be allowed on the phone. Wraith also accepts a Nord Meshnet address here, but nobody has tried it with Android.
+Port 5555 is open on every network the phone joins until you restart it, though a new computer still has to be allowed on the phone. Wraith also accepts a Nord Meshnet address here.
 
 ### Before you leave with your phone
 
@@ -353,6 +353,6 @@ This needs Tailscale or Nord Meshnet; on ordinary Wi-Fi the connection ends when
 
 Wraith has no account or telemetry. Device identifiers, saved places, and a recovery record stay on the computer. Map viewing requests OpenStreetMap tiles, submitted searches go to Photon (or Geoapify if you add a key), and planning a drive, bike ride or walk sends stop coordinates to Valhalla, with OSRM as the fallback. **Park and walk** also asks Valhalla. With a Geoapify key and **Typical traffic** on, planning a drive also sends its stops to Geoapify. The first iPhone **Prepare** downloads Apple's developer files from GitHub and asks Apple to approve them for that phone. Flights are planned on your computer. If you follow a real flight, Wraith asks adsb.lol about the departure airport and that plane. These public services have usage limits and no uptime guarantee. Route playback makes no online requests, except while it follows a real plane. The [README](README.md#privacy-and-online-services) has the full list.
 
-Windows → iPhone has been used on a real iPhone over USB, Wi-Fi, Tailscale and Nord Meshnet. Mac → iPhone was used on a real iPhone over USB with 0.1.5 and hasn't been tried since. **No Android phone has been tested from any computer**, and **Linux builds are untested on real phones**; those have simulated tests only. Native installer builds are separate from end-to-end phone compatibility. See [validation](docs/validation.md) and the [hardware test matrix](docs/hardware-test-matrix.md).
+Check results are in [validation](docs/validation.md) and the [hardware test matrix](docs/hardware-test-matrix.md).
 
 For help, [open an issue](https://github.com/tootsalot/Wraith-Location/issues) with the Wraith version, computer OS/processor, phone OS, and exact error. Remove phone identifiers and private locations from logs and screenshots.

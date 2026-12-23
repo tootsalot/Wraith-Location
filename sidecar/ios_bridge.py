@@ -28,6 +28,7 @@ LOCATION_ACK_TIMEOUT = 5.0
 WIFI_ACK_TIMEOUT = 30.0
 AWAKE_SECONDS = 180  # How long one request to stay awake lasts if this computer disappears.
 AWAKE_RENEW_SECONDS = 60
+IMAGE_INSTALL_TIMEOUT = 90.0  # The pinned library waits forever if the iPhone never answers. Below the app's 180 second limit.
 PROTOCOL_OUT = sys.stdout
 # Third-party prints must never corrupt the protocol stream.
 sys.stdout = sys.stderr
@@ -36,12 +37,14 @@ logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 import ifaddr
 from packaging.version import Version
 from pymobiledevice3 import usbmux
-from pymobiledevice3.exceptions import AlreadyMountedError, RemotePairingCompletedError
+from pymobiledevice3.exceptions import AlreadyMountedError, NoSuchBuildIdentityError, RemotePairingCompletedError
 from pymobiledevice3.lockdown import create_using_usbmux, get_mobdev2_lockdowns
 from pymobiledevice3.pair_records import iter_remote_paired_identifiers
 from pymobiledevice3.remote import tunnel_service, userspace_tunnel
+from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.remote.tunnel_service import (CoreDeviceTunnelProxy, RemotePairingLockdownService,
                                                     RemotePairingTunnelService)
+from pymobiledevice3.services.cryptexd import CryptexdService, fetch_cryptex_ddi
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 from pymobiledevice3.services.mobile_image_mounter import PersonalizedImageMounter, fetch_personalized_ddi
@@ -466,11 +469,51 @@ class Bridge:
 
     async def ensure_image(self, provider):
         async with PersonalizedImageMounter(provider) as mounter:
-            if not await mounter.is_image_mounted("Personalized"):
-                # Keep potentially slow first-run download off the session event loop.
-                image, manifest, trustcache = await asyncio.to_thread(fetch_personalized_ddi)
+            if await mounter.is_image_mounted("Personalized"):
+                return
+            # Keep potentially slow first-run download off the session event loop.
+            image, manifest, trustcache = await asyncio.to_thread(fetch_personalized_ddi)
+            try:
                 with suppress(AlreadyMountedError):
                     await mounter.mount(image, manifest, trustcache)
+                return
+            except (KeyError, NoSuchBuildIdentityError) as error:
+                # That image lists the iPhones it supports. For a newer one, such as the iPhone 18,
+                # pinned 11.12.4 runs past the list and raises KeyError: 'ApBoardID'.
+                if isinstance(error, KeyError) and error.args != ("ApBoardID",):
+                    raise
+        await self.install_any_iphone_image(provider)
+
+    async def install_any_iphone_image(self, provider):
+        """Install Apple's other developer image, which isn't tied to a list of iPhones."""
+        # Before iOS 26.4 this install crashes the iPhone's installer; upstream has only tried it from 27.
+        if Version(provider.product_version) < Version("27.0"):
+            raise RuntimeError("Apple's developer files don't cover this iPhone on its current iOS. Update the iPhone to iOS 27 or later, then try again.")
+        files = await asyncio.to_thread(fetch_cryptex_ddi)
+        if isinstance(provider, RemoteServiceDiscoveryService):
+            return await self.install_through_tunnel(provider, files)
+        if self.session:
+            raise RuntimeError("Restore the active iPhone location before preparing another iPhone.")
+        # The installer is only reachable through a tunnel, and one process can hold only one.
+        tunnel = userspace_tunnel.UserspaceRsdTunnel(serial=provider.udid, autopair=False, remotepairing_fallback=False)
+        rsd = await tunnel.aopen()
+        try:
+            if rsd.udid != provider.udid:
+                raise RuntimeError("Connected iPhone does not match the selected device.")
+            await self.install_through_tunnel(rsd, files)
+        finally:
+            try:
+                await asyncio.wait_for(tunnel.aclose(), 8)
+            except BaseException as error:
+                self.transport_error = error
+                raise
+
+    async def install_through_tunnel(self, rsd, files):
+        try:
+            async with asyncio.timeout(IMAGE_INSTALL_TIMEOUT):
+                await CryptexdService(rsd).auto_install_ddi(files)
+        except TimeoutError:
+            raise RuntimeError("The iPhone did not finish installing Apple's developer files. Restart the iPhone, then try again.") from None
 
     async def tailscale_service(self, udid):
         """An authenticated Tailscale route, or None and the reason when the local network must serve."""

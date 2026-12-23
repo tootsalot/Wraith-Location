@@ -676,6 +676,71 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(providers, [(service, None)])
             service.close.assert_awaited()
 
+    def image_mounter(self, error, mounted=False):
+        mounter = MagicMock(is_image_mounted=AsyncMock(return_value=mounted), mount=AsyncMock(side_effect=error))
+        mounter.__aenter__ = AsyncMock(return_value=mounter)
+        mounter.__aexit__ = AsyncMock(return_value=None)
+        return mounter
+
+    async def test_pinned_library_raises_key_error_for_an_iphone_its_image_does_not_list(self):
+        from pymobiledevice3.services.mobile_image_mounter import request_personalization_manifest
+        manifest = {"BuildIdentities": [{"ApBoardID": "0x01", "ApChipID": "0x02"}, {"Cryptex1,ChipID": "0xFF10"}]}
+        with self.assertRaises(KeyError) as caught:
+            await request_personalization_manifest(manifest, {"BoardId": 3, "ChipID": 4}, 1, b"")
+        self.assertEqual(caught.exception.args, ("ApBoardID",))
+
+    async def test_iphone_missing_from_the_usual_image_gets_the_general_one_through_a_tunnel(self):
+        class Rsd:
+            udid, product_version = self.PHONE, "27.2"
+        rsd, installer = Rsd(), SimpleNamespace(auto_install_ddi=AsyncMock())
+        tunnel = SimpleNamespace(aopen=AsyncMock(return_value=rsd), aclose=AsyncMock())
+        usb = SimpleNamespace(udid=self.PHONE, product_version="27.2")
+        unlisted = KeyError("ApBoardID")
+        with patch.object(bridge_module, "fetch_personalized_ddi", return_value=("image", "manifest", "cache")), \
+                patch.object(bridge_module, "fetch_cryptex_ddi", return_value="files") as fetch, \
+                patch.object(bridge_module, "RemoteServiceDiscoveryService", Rsd), \
+                patch.object(bridge_module, "CryptexdService", return_value=installer) as service, \
+                patch.object(bridge_module.userspace_tunnel, "UserspaceRsdTunnel", return_value=tunnel) as opened, \
+                patch.object(bridge_module, "PersonalizedImageMounter") as mounters:
+            bridge = bridge_module.Bridge()
+            # A listed iPhone, or one that already has its files, never reaches the new path.
+            for mounter in (self.image_mounter(None), self.image_mounter(unlisted, mounted=True)):
+                mounters.return_value = mounter
+                await bridge.ensure_image(usb)
+            # Neither does an unrelated failure.
+            mounters.return_value = self.image_mounter(KeyError("ApImg4Ticket"))
+            with self.assertRaisesRegex(KeyError, "ApImg4Ticket"):
+                await bridge.ensure_image(usb)
+            fetch.assert_not_called()
+
+            mounters.return_value = self.image_mounter(unlisted)
+            await bridge.ensure_image(usb)
+            opened.assert_called_once_with(serial=self.PHONE, autopair=False, remotepairing_fallback=False)
+            service.assert_called_once_with(rsd)
+            installer.auto_install_ddi.assert_awaited_once_with("files")
+            tunnel.aclose.assert_awaited_once()
+
+            # A saved-address connection already has the tunnel.
+            await bridge.ensure_image(rsd)
+            opened.assert_called_once()
+            self.assertEqual(installer.auto_install_ddi.await_count, 2)
+
+            with self.assertRaisesRegex(RuntimeError, "iOS 27"):
+                await bridge.ensure_image(SimpleNamespace(udid=self.PHONE, product_version="26.4"))
+            rsd.udid = "another-phone"
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                await bridge.ensure_image(usb)
+            self.assertEqual(tunnel.aclose.await_count, 2)
+            self.assertEqual(installer.auto_install_ddi.await_count, 2)
+
+            # The pinned library would wait forever for an iPhone that never answers.
+            rsd.udid = self.PHONE
+            installer.auto_install_ddi = lambda _files: asyncio.sleep(3600)
+            with patch.object(bridge_module, "IMAGE_INSTALL_TIMEOUT", 0.05), self.assertRaisesRegex(RuntimeError, "did not finish installing"):
+                await bridge.ensure_image(usb)
+            self.assertEqual(tunnel.aclose.await_count, 3)
+            self.assertIsNone(bridge.transport_error)
+
     async def test_silent_developer_services_end_with_a_reason_and_close_the_route(self):
         service = SimpleNamespace(close=AsyncMock())
         bridge = bridge_module.Bridge()

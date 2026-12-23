@@ -55,10 +55,11 @@ export function parseDevices(output, connection = 'usb') {
 }
 
 export class AndroidAdapter {
-  constructor({rootPath = process.cwd(), resourcesPath, runner = run, onSessionEnd = () => {}, onLocationRefresh = () => {}, now = Date.now, tunnel = onPrivateTunnel} = {}) {
+  constructor({rootPath = process.cwd(), resourcesPath, runner = run, platform = process.platform, onSessionEnd = () => {}, onLocationRefresh = () => {}, now = Date.now, tunnel = onPrivateTunnel} = {}) {
     this.rootPath = rootPath;
     this.resourcesPath = resourcesPath;
     this.runner = runner;
+    this.platform = platform;
     this.onSessionEnd = onSessionEnd;
     this.onLocationRefresh = onLocationRefresh;
     this.now = now;
@@ -148,10 +149,12 @@ export class AndroidAdapter {
         continue;
       }
       if (!entry.usb) {
+        let devpath = '';
         try {
-          const devpath = await this.command(['-s', entry.serial, 'get-devpath'], {timeoutMs: 5_000});
-          entry.usb = /^usb:/m.test(devpath.stdout.trim());
+          devpath = (await this.command(['-s', entry.serial, 'get-devpath'], {timeoutMs: 5_000})).stdout.trim();
         } catch { /* Unauthorized devices may not return a device path. */ }
+        // ADB's Windows USB driver never records a path. parseDevices already dropped network phones and emulators.
+        entry.usb = /^usb:/m.test(devpath) || (this.platform === 'win32' && ['', 'unknown'].includes(devpath));
       }
       if (entry.usb) this.knownUsb.add(entry.serial);
       if (entry.usb || (entry.adbState !== 'device' && this.knownUsb.has(entry.serial))) devices.push(entry);
