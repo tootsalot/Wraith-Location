@@ -234,13 +234,22 @@ test('reset is USB-targeted transport-only and rejects late events before a new 
   h.child.kill();
 });
 
-test('recovery uses a bounded timeout while first-time preparation retains its longer timeout', async () => {
-  const h = harness(); const calls = [];
-  h.adapter.request = async (method, params, timeout) => { calls.push({ method, params, timeout }); return { applied: true }; };
-  await h.adapter.set(device, { latitude: 1, longitude: 2, sessionId: 'initial' });
-  await h.adapter.set(device, { latitude: 1, longitude: 2, sessionId: 'retry', reconnecting: true });
-  assert.deepEqual(calls.map((value) => value.timeout), [60000, 20000]);
-  assert.deepEqual(calls.map((value) => value.params.sessionId), ['initial', 'retry']);
+test('every request that can end the helper allows longer than the helper itself needs', async () => {
+  const h = harness(); const allowed = {};
+  h.adapter.request = async (method, params, timeout) => { allowed[method] = timeout / 1000; return { applied: true, cleared: true }; };
+  await h.adapter.prepare(device);
+  await h.adapter.set(device, { latitude: 1, longitude: 2, sessionId: 'live' });
+  await h.adapter.update(device, { latitude: 3, longitude: 4, sessionId: 'live' });
+  await h.adapter.clear(device);
+  const helper = readFileSync(new URL('../sidecar/ios_bridge.py', import.meta.url), 'utf8');
+  const seconds = name => Number(helper.match(new RegExp(`^${name} = ([\\d.]+)`, 'm'))[1]);
+  const doze = seconds('WIFI_ACK_TIMEOUT'), close = 8;
+  const prepare = seconds('ROUTE_TIMEOUT') + seconds('TRUST_TIMEOUT') + seconds('IMAGE_TIMEOUT') + close;
+  const connect = seconds('PROBE_TIMEOUT') + prepare + seconds('TUNNEL_TIMEOUT') + seconds('SERVICES_TIMEOUT') + close;
+  assert.ok(allowed.prepare > prepare, 'prepare');
+  assert.ok(allowed.set > connect + seconds('LOCATION_ACK_TIMEOUT'), 'set can install the developer files after the phone restarted');
+  assert.ok(allowed.update > doze + doze + close, 'update can wait for a dozing phone twice');
+  assert.ok(allowed.clear > doze + close + connect, 'restore must not end the helper before it sends the restore command');
 });
 
 test('update retargets only the live session, without the reconnect probe that set uses', async () => {
@@ -250,20 +259,21 @@ test('update retargets only the live session, without the reconnect probe that s
   await h.adapter.set(device, { latitude: 1, longitude: 2, sessionId: 'live' });
   await h.adapter.update(device, { latitude: 3, longitude: 4, sessionId: 'live' });
   await assert.rejects(h.adapter.update(device, { latitude: 5, longitude: 6, sessionId: 'old' }), /no longer active/);
-  assert.deepEqual(calls.map(({ method, params, timeout }) => [method, params.latitude, timeout]), [['set', 1, 60000], ['update', 3, 20000]]);
+  assert.deepEqual(calls.map(({ method, params }) => [method, params.latitude]), [['set', 1], ['update', 3]]);
   assert.equal(calls[1].params.generation, calls[0].params.generation + 1);
   assert.equal(h.adapter.activeTarget.latitude, 3);
 });
 
-test('a Wi-Fi update allows longer than the helper waits for a dozing phone', async () => {
-  const h = harness(); let allowed;
-  h.adapter.connection = 'wifi';
-  const wireless = { ...device, connection: 'wifi' };
-  h.adapter.request = async (method, params, timeout) => { allowed = timeout; return { applied: true }; };
-  await h.adapter.set(wireless, { latitude: 1, longitude: 2, sessionId: 'live' });
-  await h.adapter.update(wireless, { latitude: 3, longitude: 4, sessionId: 'live' });
-  const helper = readFileSync(new URL('../sidecar/ios_bridge.py', import.meta.url), 'utf8');
-  assert.ok(allowed > Number(helper.match(/^WIFI_ACK_TIMEOUT = ([\d.]+)/m)[1]) * 1000 + 8000, 'the helper needs time to close the session itself');
+test('quitting reaches the helper while another request still waits, and a closed pipe is not a crash', async () => {
+  const h = harness();
+  const preparing = assert.rejects(h.adapter.prepare(device), /closed/);
+  await new Promise(setImmediate);
+  const disposal = h.adapter.dispose({ restore: false });
+  await new Promise(setImmediate);
+  assert.deepEqual(h.requests.map((item) => item.method), ['prepare', 'shutdown']);
+  h.child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+  h.reply(h.requests[1], { stopped: true });
+  await disposal; await preparing;
 });
 
 test('failed upstream reset terminates and detaches sidecar so reconnect uses a fresh process', async () => {

@@ -6,7 +6,7 @@ const MAX_POINTS = 50000;
 // Enough to reach 15 seconds on each side at 10 fixes a second.
 const MAX_SPEED_WINDOW_STEPS = 150;
 
-const decode = value => value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-f]+);/gi, (_, entity) => {
+const decode = value => value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-f]+);/gi, (_, entity) => {
   const named = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[entity.toLowerCase()];
   if (named) return named;
   const code = entity[1].toLowerCase() === 'x' ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
@@ -14,16 +14,23 @@ const decode = value => value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').repla
 }).trim();
 const escape = value => String(value).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 
+// Points in a comment don't count, and CDATA becomes ordinary text, so neither can look like a tag.
+const plainXml = xml => xml.replace(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, (_, text) => text ? escape(text) : '');
+
 function points(xml, tag) {
   const result = [];
-  const pattern = new RegExp(`<(?:\\w+:)?${tag}\\b([^>]*?)(?:/>|>([\\s\\S]*?)</(?:\\w+:)?${tag}>)`, 'gi');
-  for (const match of xml.matchAll(pattern)) {
-    const attribute = name => match[1].match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i'))?.[1];
-    const latitude = Number(attribute('lat')), longitude = Number(attribute('lon'));
+  // An attribute value may hold ">" but never "<", so each tag is read once however broken the file is.
+  const opening = new RegExp(`<(?:\\w+:)?${tag}(?=[\\s/>])((?:[^<>"']|"[^"<]*"|'[^'<]*')*)>`, 'gi');
+  const next = new RegExp(`</?(?:\\w+:)?${tag}(?=[\\s/>])`, 'gi');
+  for (const match of xml.matchAll(opening)) {
+    const attributes = {};
+    for (const [, name, double, single] of match[1].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attributes[name.toLowerCase()] ??= (double ?? single).trim();
+    const latitude = Number(attributes.lat || NaN), longitude = Number(attributes.lon || NaN);
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) continue;
-    const body = match[2] || '';
+    const start = next.lastIndex = match.index + match[0].length;
+    const body = match[1].endsWith('/') ? '' : xml.slice(start, next.exec(xml)?.index);
     const time = Date.parse(body.match(/<(?:\w+:)?time>([^<]+)</i)?.[1] || '');
-    const name = body.match(/<(?:\w+:)?name>([\s\S]*?)<\/(?:\w+:)?name>/i)?.[1];
+    const name = body.match(/<(?:\w+:)?name>([^<]*)</i)?.[1];
     result.push({ latitude, longitude, time: Number.isFinite(time) ? time : null, ...(name ? { label: decode(name).slice(0, 120) } : {}) });
     if (result.length > 2_000_000) throw new Error('This GPX file has too many points.');
   }
@@ -33,9 +40,10 @@ function points(xml, tag) {
 // Returns either a ready-to-play track or a short list of stops to route.
 export function parseGpx(xml) {
   if (typeof xml !== 'string' || !xml.length) throw new Error('The GPX file is empty.');
-  if (xml.length > MAX_GPX_BYTES) throw new Error('GPX files must be smaller than 25 MB.');
+  if (Buffer.byteLength(xml) > MAX_GPX_BYTES) throw new Error('GPX files must be smaller than 25 MB.');
+  xml = plainXml(xml);
   if (!/<(?:\w+:)?gpx\b/i.test(xml)) throw new Error('This is not a GPX file.');
-  const name = decode(xml.match(/<(?:\w+:)?(?:trk|rte|metadata)\b[^>]*>\s*<(?:\w+:)?name>([\s\S]*?)<\/(?:\w+:)?name>/i)?.[1] || '').slice(0, 120) || null;
+  const name = decode(xml.match(/<(?:\w+:)?(?:trk|rte|metadata)\b[^<>]*>\s*<(?:\w+:)?name>([^<]*)</i)?.[1] || '').slice(0, 120) || null;
   const track = points(xml, 'trkpt');
   const routePoints = points(xml, 'rtept');
   if (track.length < 2 && routePoints.length >= 2 && routePoints.length <= 12) {
@@ -55,7 +63,14 @@ export function parseGpx(xml) {
   // an uncapped window would span the whole track for every segment.
   const segments = timed ? kept.slice(1).map((end, j) => {
     let from = kept[j], to = end;
-    for (let step = 0; step < MAX_SPEED_WINDOW_STEPS && unique[to].time - unique[from].time < 15000 && (from > 0 || to < unique.length - 1); step++) { if (from > 0) from--; if (to < unique.length - 1) to++; }
+    if (unique[from].time == null || unique[to].time == null) return [null, 2];
+    for (let step = 0; step < MAX_SPEED_WINDOW_STEPS && unique[to].time - unique[from].time < 15000; step++) {
+      // A point without a time says nothing about speed, so the window ends beside it.
+      const before = unique[from - 1]?.time != null, after = unique[to + 1]?.time != null;
+      if (!before && !after) break;
+      if (before) from--;
+      if (after) to++;
+    }
     const seconds = (unique[to].time - unique[from].time) / 1000, meters = cumulative[to] - cumulative[from];
     const mps = seconds > 0 ? meters / seconds : 0;
     return mps >= 0.5 && mps < 110 ? [Math.round(mps * 3.6), 2] : [null, 2];

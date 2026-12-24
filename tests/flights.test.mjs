@@ -321,3 +321,51 @@ test('a real flight can be planned for later, but not to arrive at a time', asyn
   assert.equal(c.state.route.following, null); assert.match(c.state.route.message, /^Flying to PHX/); assert.equal(c.followedFlight(), null);
   await c.dispose();
 });
+
+test('a plane that landed before it was heard clear of its runway is still followed there', async () => {
+  const route = await plan(['SMF', 'PHX'], 1), [from, to] = await Promise.all(['KSMF', 'KPHX'].map(code => airports.read(code)));
+  let now = 1_700_000_000_000;
+  const runway = route.coordinates[route.profile.flights[0].departure.runwayStart];
+  const seen = { at: now, hex: 'a1b2c3', latitude: runway[1], longitude: runway[0], ground: false, altitude: 300, speed: 80, climb: 8 };
+  seen.track = bearing([from.lon, from.lat], runway);
+  const reports = [seen, { ...seen, at: now + 7_000_000, latitude: to.lat, longitude: to.lon, ground: true }];
+  const tracker = { locate: async () => reports.shift(), departed: async () => [] };
+  const flight = new FollowedFlight({ route, from, to, airports, tracker, callsign: 'SWA1234', now: () => now, random: seededRandom(1) });
+  await flight.poll(); await flight.poll();
+  assert.ok(flight.landing);
+  let last = flight.at;
+  for (let second = 0; !flight.done; second++) {
+    assert.ok(second < 20_000, 'the flight never ends');
+    now += 1000;
+    const { point } = flight.step(1);
+    assert.ok(distanceBetween(place(last), place(point)) < 350); last = point;
+  }
+  assert.ok(distanceBetween(place(flight.at), route.coordinates.at(-1)) < 1);
+});
+
+test('airports without a usable map can still be followed from and to', async () => {
+  const plane = await pretendPlane(['SMF', 'PHX'], { seed: 3 });
+  const bare = code => Object.assign(Object.create(Object.getPrototypeOf(code)), code, { ground: () => null });
+  const [from, to] = await Promise.all(['KSMF', 'KPHX'].map(async code => bare(await airports.read(code))));
+  const route = await new Router({}).plan(plane.route.waypoints, { mode: 'fly' });
+  const flight = new FollowedFlight({ route, from, to, airports, tracker: new FlightTracker({ fetcher: plane.fetcher, now: plane.now }), callsign: 'SWA1234', now: plane.now, random: seededRandom(3) });
+  for (let second = 0, next = 0; !flight.done; second++) {
+    assert.ok(second < 60_000, 'the flight never ends');
+    plane.second();
+    if (second >= next && !flight.landing) { await flight.poll(); next = second + flight.pollSeconds(); assert.equal(flight.failures, 0); }
+    flight.step(1);
+  }
+  assert.deepEqual(normalizeRoute(flight.flown).profile.flights, [{ departure: null, arrival: null }]);
+});
+
+test('one unreadable position does not lose the takeoff, and the airline route list is downloaded once', async () => {
+  const now = 1_700_000_000_000, row = seconds => [seconds, 33.9, -118.4 - seconds / 1000, 2000, 300, 270, 0, 1500];
+  let downloads = 0;
+  const tracker = new FlightTracker({ now: () => now, fetcher: async url => {
+    if (url.endsWith('.csv.gz')) { downloads += 1; return new Response(gzipSync('SWA1,SWA,1,SWA,KSMF-KPHX\nSWA2,SWA,2,SWA,KSMF-KLAS')); }
+    return answer({ timestamp: now / 1000 - 500, trace: [row(300), [310, null, null], ['x', 1, 1], row(320)] });
+  } });
+  assert.equal((await tracker.departed('a1b2c3')).length, 2);
+  const [first, second] = await Promise.all([tracker.routes(['SWA1']), tracker.routes(['SWA2', 'SWA3'])]);
+  assert.deepEqual([first.get('SWA1'), second.get('SWA2'), second.get('SWA3'), downloads], [['KSMF', 'KPHX'], ['KSMF', 'KLAS'], [], 1]);
+});

@@ -167,22 +167,23 @@ export function savePosition(motion) {
 // Puts a fresh motion back at a saved position. A wait that had started keeps the time it had left.
 export function restorePosition(motion, { leg = 0, distance = 0, wait = 0, staying = false }) {
   if (motion instanceof TripMotion) {
+    const finished = leg >= motion.legs.length;
     motion.index = Math.min(leg, motion.legs.length - 1);
     if (staying && motion.current.staySeconds) {
       motion.current.motion.distance = motion.current.motion.path.distanceMeters;
       motion.dwell = Math.min(wait, motion.current.staySeconds);
       motion.drift = new GpsDrift({ sigma: 3, tau: 20, random: motion.random });
-    } else restorePosition(motion.current.motion, { distance, wait });
+    } else restorePosition(motion.current.motion, finished ? { distance: Infinity } : { distance, wait });
     motion.retime();
     return motion;
   }
   motion.distance = Math.min(distance, motion.path.distanceMeters);
   if (motion.mode === 'fly' && motion.realistic) {
     const flight = motion.legAt(motion.distance);
-    // A plane that was in the air carries on at flying speed.
-    if (motion.distance > flight.taxiOut && motion.distance < flight.touchdown) {
+    // A plane that was in the air or slowing on the runway carries on at that speed.
+    if (motion.distance > flight.taxiOut && motion.distance < flight.taxiIn) {
       const speed = Math.min(motion.topSpeedMps, motion.allowedSpeed(flight), Math.sqrt(4.4 * (motion.distance - flight.taxiOut)));
-      motion.speed = speed; motion.airborne = speed >= 75;
+      motion.speed = speed; motion.airborne = speed >= 75 && motion.distance < flight.touchdown;
     }
   }
   if (wait > 0) {

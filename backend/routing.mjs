@@ -97,7 +97,7 @@ export function normalizeRoute(input) {
   if (!input || typeof input !== 'object') throw new Error('Invalid route.');
   if (input.kind === 'trip') return normalizeTrip(input);
   const mode = MODES[input.mode] ? input.mode : 'drive';
-  const coordinates = Array.isArray(input.coordinates) ? input.coordinates.map(p => Array.isArray(p) ? [round6(Number(p[0])), round6(Number(p[1]))] : p) : null;
+  const coordinates = Array.isArray(input.coordinates) ? input.coordinates.map(p => Array.isArray(p) ? p.map(value => typeof value === 'number' ? round6(value) : value) : p) : null;
   const path = measurePath(coordinates);
   const last = coordinates.length - 1;
   if (!Array.isArray(input.waypoints) || input.waypoints.length < 2 || input.waypoints.length > MAX_ROUTE_STOPS) throw new Error('Invalid route stops.');
@@ -212,7 +212,7 @@ const lonLat = ({ longitude, latitude }) => [round6(longitude), round6(latitude)
 const ahead = ([longitude, latitude], heading, meters) => lonLat(offsetPoint({ latitude, longitude }, Math.sin(heading * Math.PI / 180) * meters, Math.cos(heading * Math.PI / 180) * meters));
 // Points of a steady turn from `start` until the plane points at `target`.
 function turnToward(start, heading, target, radius) {
-  const off = at => ((bearing(at, target) - heading + 540) % 360) - 180;
+  const off = at => ((bearing(at, target) - heading) % 360 + 540) % 360 - 180;
   const points = [start], side = Math.sign(off(start)) || 1, chord = 2 * radius * Math.sin(TURN_STEP_DEGREES * Math.PI / 360);
   for (let turned = 0; turned < 270 && off(points.at(-1)) * side > TURN_STEP_DEGREES; turned += TURN_STEP_DEGREES) {
     points.push(ahead(points.at(-1), heading + side * TURN_STEP_DEGREES / 2, chord));
@@ -312,7 +312,9 @@ export class Router {
       }
       return normalizeRoute({ id: randomUUID(), mode, waypoints, ...flightPath(waypoints, { maps, random: this.random }) });
     }
-    if (this.now() - this.lastRequest < 1000) throw new Error('Wait a second before planning another route.');
+    // A computer clock set back must not block planning until it catches up.
+    const sinceLast = this.now() - this.lastRequest;
+    if (sinceLast >= 0 && sinceLast < 1000) throw new Error('Wait a second before planning another route.');
     this.lastRequest = this.now();
     let planned, primaryError;
     try { planned = await this.valhalla(waypoints, mode); }
@@ -363,7 +365,11 @@ export class Router {
       for (const [gate, at] of gates) {
         if (!gate || !this.airports) continue;
         const key = gate.join();
-        if (!this.curbs.has(key)) { await takeTurn(); this.curbs.set(key, await this.curb(gate).catch(() => null)); }
+        if (!this.curbs.has(key)) {
+          await takeTurn();
+          // Only an answer is kept, so a service that was down is asked again for the next plan.
+          await this.curb(gate).then(curb => this.curbs.set(key, curb), () => {});
+        }
         const curb = this.curbs.get(key) ?? (reachable(gate, waypoints[at]) ? null : { longitude: gate[0], latitude: gate[1] });
         if (curb) waypoints[at] = { ...waypoints[at], ...curb };
       }
@@ -449,8 +455,7 @@ export class Router {
     while (start < coordinates.length - 1) {
       let end = start + 1, length = 0;
       while (end < coordinates.length - 1 && end - start < TRACE_CHUNK_POINTS) {
-        const [a, b] = [coordinates[end - 1], coordinates[end]];
-        length += Math.hypot((b[0] - a[0]) * 111320 * Math.cos(a[1] * Math.PI / 180), (b[1] - a[1]) * 111320);
+        length += distanceBetween(coordinates[end - 1], coordinates[end]);
         if (length > TRACE_CHUNK_METERS) break;
         end++;
       }

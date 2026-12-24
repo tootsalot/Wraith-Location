@@ -260,3 +260,27 @@ test('gate waits and runway holds vary from flight to flight', () => {
   assert.equal(new Set(gates.map(Math.round)).size, gates.length, 'No two gate waits are the same.');
   assert.equal(new Set(holds.map(Math.round)).size, holds.length, 'No two runway holds are the same.');
 });
+
+test('roads without signal data get as many invented stops however they are divided', () => {
+  const path = measurePath(Array.from({ length: 101 }, (_, i) => [i * 0.002, 0])); // About 22 km.
+  const count = mode => { let stops = 0; for (let seed = 1; seed <= 60; seed++) stops += new Motion(path, null, { mode, realistic: true, seed }).stops.length; return stops / 60; };
+  const [drive, walk] = [count('drive'), count('walk')];
+  // One place every 900 m on average, 15% of them a stop.
+  assert.ok(Math.abs(drive - 3.6) < 0.8, `${drive}`); assert.ok(Math.abs(walk - 3.6) < 0.8, `${walk}`);
+});
+
+test('a posted road without a known limit does not stop a bike', () => {
+  const path = measurePath([[0, 0], [0.01, 0]]);
+  const motion = new Motion(path, { spans: [[0, 1, null, 1]], signals: [] }, { mode: 'bike', realistic: true, seed: 1 });
+  for (let i = 0; i < 60; i++) motion.step(1);
+  assert.ok(motion.distance > 100);
+});
+
+test('the way to the opposite side of the globe is a real path', () => {
+  const start = [0, 0], end = [180, 0], path = measurePath([start, end]);
+  let last = start;
+  for (let i = 1; i <= 100; i++) {
+    const point = pointAlong(path, path.distanceMeters * i / 100), next = [point.longitude, point.latitude];
+    assert.ok(Math.abs(distanceBetween(last, next) - path.distanceMeters / 100) < 1000); last = next;
+  }
+});

@@ -190,3 +190,10 @@ test('a key saved in Settings takes priority over a development key', async t =>
   await dev.load();
   assert.deepEqual([dev.key, dev.status().geoapify.development], [KEY, false]);
 });
+
+test('a key that could not be saved is not kept', async () => {
+  const providers = new Providers({ path: 'unused', fetchImpl: async () => new Response('{}') });
+  providers.save = async () => { throw new Error('Disk full'); };
+  await assert.rejects(providers.setGeoapifyKey('A'.repeat(32)), /Disk full/);
+  assert.equal(providers.status().geoapify.configured, false);
+});

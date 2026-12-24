@@ -187,10 +187,8 @@ export class Controller extends EventEmitter {
   }
   async scan() {
     const previousDevices = this.state.devices;
-    if (this.now() - this.networkCheckedAt >= 15000) {
-      this.networkCheckedAt = this.now();
-      this.state.network = await this.network().catch(() => ({wifi: false}));
-    }
+    // Only the offer to switch a live USB phone to Wi-Fi needs this, and on Windows it starts PowerShell.
+    if (this.state.session?.status === 'active' && this.state.session.connection !== 'wifi' && this.now() - this.networkCheckedAt >= 15000) await this.checkNetwork();
     const results = await Promise.all(Object.entries(this.adapters).map(async ([platform, adapter]) => {
       try {
         const status = await adapter.status();
@@ -235,6 +233,10 @@ export class Controller extends EventEmitter {
     await this.rememberAndroidWifi();
     this.notify(); return this.snapshot();
   }
+  async checkNetwork() {
+    this.networkCheckedAt = this.now();
+    this.state.network = await this.network().catch(() => ({wifi: false}));
+  }
   async discardUnresolvedSessionForDifferentPhone() {
     const previous = this.state.session;
     if (!previous || !REPLACEABLE_SESSION_STATUSES.has(previous.status)) return false;
@@ -267,7 +269,7 @@ export class Controller extends EventEmitter {
     }
 
     this.deviceMisses.delete(previous.deviceId);
-    this.pauseRouteMotion(); this.state.route = null; this.wander = null; this.stopDrift();
+    this.pauseRouteMotion(); this.state.route = null; this.motion = null; this.wander = null; this.stopDrift();
     const oldId = typeof previous.deviceId === 'string' ? previous.deviceId : null;
     const oldSerial = typeof previous.serial === 'string' ? previous.serial : oldId?.replace(/^[^:]+:/, '');
     if (oldId && oldSerial && typeof previous.platform === 'string') {
@@ -369,13 +371,14 @@ export class Controller extends EventEmitter {
   // Read-only, so it runs beside a live location instead of blocking it.
   async checkWifiSetup({ platform, deviceId } = {}) {
     if (this.state.busy) throw new Error('Wait for the current device operation to finish.');
-    const { devices, session, preferences, network } = this.state;
+    const { devices, session, preferences } = this.state;
     const phone = devices.find(device => device.id === (session?.deviceId || deviceId)) || devices.find(device => device.platform === platform) || null;
     // The iPhone helper takes one request at a time, so a search would hold up route steps.
     if (this.state.route?.status === 'running' && session?.connection !== 'wifi') throw new Error('Pause the route first, then check your setup.');
     const chosen = session?.platform || phone?.platform || platform;
     if (!Object.hasOwn(TAILSCALE_PREFERENCE, chosen)) throw new Error('Choose iPhone or Android.');
-    return wifiChecks(await gatherWifiFacts({ platform: chosen, phone, session, saved: preferences[TAILSCALE_PREFERENCE[chosen]], adapter: this.adapters[chosen], network }));
+    await this.checkNetwork();
+    return wifiChecks(await gatherWifiFacts({ platform: chosen, phone, session, saved: preferences[TAILSCALE_PREFERENCE[chosen]], adapter: this.adapters[chosen], network: this.state.network }));
   }
   switchToWifi(id) { return this.switchConnection(id, 'wifi'); }
   // iOS returns to the real location when the connection sending a simulated one closes. So the
@@ -410,7 +413,7 @@ export class Controller extends EventEmitter {
         }
         if (this.closing || this.suspended) throw new Error('The switch was interrupted.');
         const { latitude, longitude } = current || {}, sessionId = randomUUID();
-        const result = current && await next.set(to, { latitude, longitude, sessionId, reconnecting: true });
+        const result = current && await next.set(to, { latitude, longitude, sessionId });
         if (this.closing || this.suspended) throw new Error('The switch was interrupted.');
         // The old connection may have dropped meanwhile; the new one holds the location either way.
         const before = { ...current };
@@ -424,7 +427,10 @@ export class Controller extends EventEmitter {
         try { await this.persist(); }
         catch (error) {
           use(from, adapter);
-          if (current) { Object.assign(current, before); this.resumeSessionId = current.id; }
+          if (current) {
+            for (const key of Object.keys(current)) if (!Object.hasOwn(before, key)) delete current[key];
+            Object.assign(current, before); this.resumeSessionId = current.id;
+          }
           throw error;
         }
         if (current) {
@@ -470,11 +476,13 @@ export class Controller extends EventEmitter {
       await this.scan(); return this.snapshot();
     });
   }
-  async applyLocation(input, route = null, options = null) {
+  // `commit` takes over a new route's motion once nothing can refuse the start any more, so a
+  // refused start leaves the current route, wander, schedule and unfinished route as they were.
+  async applyLocation(input, route = null, options = null, commit = () => {}) {
     const point = place(input);
-    this.assertNoJump(input?.deviceId, point);
-    if (!route) this.assertNearScheduledStart(point);
     return this.exclusive(async () => {
+      this.assertNoJump(input?.deviceId, point);
+      if (!route) this.assertNearScheduledStart(point);
       const device = this.device(input.deviceId);
       const previous = this.state.session;
       if (previous && previous.deviceId !== device.id) {
@@ -491,6 +499,7 @@ export class Controller extends EventEmitter {
       try { await this.persist(); }
       catch (error) { this.state.session = previous; throw error; }
       const previousRoute = this.state.route;
+      commit();
       this.state.route = route ? { id: route.id, deviceId: device.id, status: 'starting', mode: options.mode, realistic: options.realistic, topSpeedMph: options.topSpeedMph, speedMph: 0, limitMph: null, limitPosted: false, waiting: false, distanceMeters: route.distanceMeters, traveledMeters: 0, remainingSeconds: options.remainingSeconds, ...(options.gateMinutes ? { gateMinutes: options.gateMinutes } : {}), point, message: 'Sending the route start to your phone…', ...(options.extra || {}) } : null;
       if (!route) {
         if (previousRoute && previousRoute.kind !== 'wander') this.forgetUnfinished();
@@ -501,12 +510,12 @@ export class Controller extends EventEmitter {
       this.retryAt = 0; this.retryAttempts = 0;
       try {
         if (recovering) await this.adapters[device.platform].reset?.(device);
-        const result = await this.adapters[device.platform].set(device, { ...point, sessionId: current.id, reconnecting: Boolean(recovering) });
+        const result = await this.adapters[device.platform].set(device, { ...point, sessionId: current.id });
         if (this.closing) throw new Error('Wraith is closing; this session must be checked when it reopens.');
         if (['unknown', 'waiting'].includes(current.status)) throw new Error(current.message);
         this.confirmActive(current, result);
         // Only held places are recent places; a route or wander start is not a place the user chose.
-        if (!route) this.state.recentPlaces = [{ id: randomUUID(), ...point, usedAt: new Date().toISOString() }, ...this.state.recentPlaces.filter(p => p.latitude !== point.latitude || p.longitude !== point.longitude)].slice(0, 12);
+        if (!route) this.state.recentPlaces = [{ id: randomUUID(), ...point, usedAt: new Date(this.now()).toISOString() }, ...this.state.recentPlaces.filter(p => p.latitude !== point.latitude || p.longitude !== point.longitude)].slice(0, 12);
         await this.persist();
         if (!route) this.startDrift(current);
         return this.snapshot();
@@ -548,7 +557,7 @@ export class Controller extends EventEmitter {
         await this.adapters[device.platform].clear(device);
         this.state.session = null; await this.persist();
         if (!keepRoute && this.state.route && this.state.route.kind !== 'wander') this.forgetUnfinished();
-        this.state.route = null; this.wander = null; this.reviewHealth(); return this.snapshot();
+        this.state.route = null; this.motion = null; this.wander = null; this.reviewHealth(); return this.snapshot();
       } catch (error) {
         this.state.session = session;
         session.status = 'unknown'; session.message = `Restoration could not be confirmed: ${error.message}`;
@@ -624,7 +633,7 @@ export class Controller extends EventEmitter {
         await this.persist(); this.notify();
         await this.adapters[device.platform].reset?.(device);
         if (!this.canResume(current)) { current.status = 'unknown'; return; }
-        const result = await this.adapters[device.platform].set(device, { latitude: current.latitude, longitude: current.longitude, label: current.label, sessionId: current.id, reconnecting: true });
+        const result = await this.adapters[device.platform].set(device, { latitude: current.latitude, longitude: current.longitude, label: current.label, sessionId: current.id });
         if (!this.canResume(current)) {
           current.status = 'unknown'; current.autoReconnect = false;
           current.message = 'Automatic reconnect was cancelled. Stop the simulation or retry manually.';
@@ -769,23 +778,27 @@ export class Controller extends EventEmitter {
     if (this.plannedRoute !== route || this.routeLocked()) throw new Error('The route changed. Start it again.');
     return { route, options, follow: { ...airports, callsign, underway: follow.underway === true } };
   }
-  // `motion` is the one a scheduled start was timed with, so its lights and waits stay the same.
-  async startRoute(input = {}, { motion } = {}) {
+  // `scheduled` carries the motion that a scheduled start was timed with, so its lights and waits stay the same.
+  async startRoute(input = {}, scheduled = null) {
     const { deviceId } = input, { route, options, follow } = await this.prepareRoute(input);
-    motion ??= this.newMotion(route, options, { follow });
-    this.clearSchedule();
+    // Cancelled or replaced while the airport maps were read.
+    if (scheduled && this.scheduled !== scheduled) return this.snapshot();
+    if (scheduled) scheduled.started = true;
+    const motion = scheduled?.motion ?? this.newMotion(route, options, { follow });
     return this.playRoute(deviceId, route, options, motion, motion.remainingSeconds());
   }
   async playRoute(deviceId, route, options, motion, totalSeconds) {
     const start = currentPoint(motion);
-    this.wander = null;
-    // Set before the first command so a failed start can still be resumed.
-    this.motion = motion; this.totalSeconds = totalSeconds; this.playedOptions = options;
-    this.interrupted = null; this.state.unfinished = null;
-    this.unfinished?.start(route, options).catch(() => {});
-    const extra = { traveledMeters: motion.distance, ...(route.kind === 'trip' ? { kind: 'trip', progress: this.progress(), speeds: options.speeds, ...this.tripPosition(motion) } : motion instanceof FollowedFlight ? { following: motion.label } : {}) };
-    this.savePosition(route.id);
-    await this.applyLocation({ deviceId, ...start, label: `${route.kind === 'trip' ? 'Trip' : 'Route'} to ${route.waypoints.at(-1).label}` }, route, { ...options, remainingSeconds: motion.remainingSeconds(), extra });
+    const extra = { traveledMeters: motion.distance, ...(route.kind === 'trip' ? { kind: 'trip', progress: this.progress(motion, totalSeconds), speeds: options.speeds, ...this.tripPosition(motion) } : motion instanceof FollowedFlight ? { following: motion.label } : {}) };
+    await this.applyLocation({ deviceId, ...start, label: `${route.kind === 'trip' ? 'Trip' : 'Route'} to ${route.waypoints.at(-1).label}` }, route, { ...options, remainingSeconds: motion.remainingSeconds(), extra }, () => {
+      this.clearSchedule();
+      this.wander = null;
+      // Set before the first command so a failed start can still be resumed.
+      this.motion = motion; this.totalSeconds = totalSeconds; this.playedOptions = options;
+      this.interrupted = null; this.state.unfinished = null;
+      this.unfinished?.start(route, options).catch(() => {});
+      this.savePosition(route.id);
+    });
     if (this.closing || this.suspended || this.state.session?.status !== 'active' || this.state.route?.status !== 'starting') return this.snapshot();
     this.state.route.status = 'running';
     this.state.route.message = this.routeRunningMessage();
@@ -833,6 +846,7 @@ export class Controller extends EventEmitter {
       if (lateMs > SCHEDULE_LATE_MS) throw new Error('Your phone or computer wasn\'t ready in time. Start the route yourself, or choose a new time.');
       await this.startRoute(scheduled.start, scheduled);
     } catch (error) {
+      if (this.scheduled !== scheduled && !scheduled.started) return;
       this.clearSchedule();
       const message = `The route to ${schedule.label} didn't start at ${clockTime(schedule.leaveAt)}. ${error.message}`;
       this.state.warning = message;
@@ -859,12 +873,11 @@ export class Controller extends EventEmitter {
     this.savePosition(route.id);
   }
   // The share of the planned time that has gone, waits included.
-  progress() {
-    const { motion } = this;
+  progress(motion = this.motion, totalSeconds = this.totalSeconds) {
     if (motion.done) return 1;
     // The time a real plane still needs is unknown at the gate, so go by distance.
     if (motion instanceof FollowedFlight) return Math.min(1, motion.distance / motion.totalMeters);
-    return this.totalSeconds ? Math.min(1, Math.max(0, 1 - motion.remainingSeconds() / this.totalSeconds)) : 1;
+    return totalSeconds ? Math.min(1, Math.max(0, 1 - motion.remainingSeconds() / totalSeconds)) : 1;
   }
   savePosition(routeId) {
     if (!this.unfinished || !this.motion) return;
@@ -973,11 +986,14 @@ export class Controller extends EventEmitter {
       if (this.closing || this.suspended || !current || current.deviceId !== route.deviceId) throw new Error('Reconnect the original phone before resuming.');
       const device = this.device(current.deviceId);
       if (current.status !== 'active') {
+        // The new id must stay the one Wraith may reconnect by itself, or a failed try would be the last.
+        const resumable = this.canResume(current);
         current.id = randomUUID(); current.status = 'reconnecting';
+        if (resumable) this.resumeSessionId = current.id;
         try {
           await this.persist(); this.notify();
           await this.adapters[device.platform].reset?.(device);
-          const result = await this.adapters[device.platform].set(device, { latitude: current.latitude, longitude: current.longitude, sessionId: current.id, reconnecting: true });
+          const result = await this.adapters[device.platform].set(device, { latitude: current.latitude, longitude: current.longitude, sessionId: current.id });
           if (this.closing || this.suspended || current.status !== 'reconnecting') throw new Error('The connection was interrupted.');
           this.confirmActive(current, result); await this.persist();
         } catch (error) {
@@ -1055,6 +1071,8 @@ export class Controller extends EventEmitter {
         current.refreshCount = (current.refreshCount || 0) + 1;
         current.refreshIntervalMs = 1000; current.refreshSource = 'command-ack';
         this.noteAnswer(current);
+        // Paused, stopped or replaced while the phone was answering.
+        if (this.state.route !== route || route.status !== 'running') { this.notify(); return; }
         if (route.kind !== 'wander' && this.motion.done) {
           route.status = 'completed'; route.speedMph = 0; route.waiting = false;
           route.message = 'Arrived. Your phone holds the destination. Plan another route, set a fixed location, or restore real location.';
@@ -1167,13 +1185,11 @@ export class Controller extends EventEmitter {
     this.assertNotScheduled();
     const id = randomUUID(), origin = { latitude: center.latitude, longitude: center.longitude };
     const wander = { id, center: origin, radiusMeters, origin, drift: new GpsDrift({ sigma: 3, tau: 20, random: this.random }), lingerUntil: this.clock(), nextLeg: null, planning: null };
-    this.motion = null;
-    // Set before the first command so a failed start can still be resumed.
-    this.wander = wander;
     await this.applyLocation({ deviceId, ...origin, label: 'Wandering' }, { id, distanceMeters: 0 }, {
       mode: 'walk', realistic: true, topSpeedMph: this.wanderPace(topSpeedMph ?? MODES.walk.defaultMph), remainingSeconds: null,
       extra: { kind: 'wander', center: origin, radiusMeters, phase: 'lingering', walkedMeters: 0, spotsVisited: 0 },
-    });
+      // Set before the first command so a failed start can still be resumed.
+    }, () => { this.motion = null; this.wander = wander; });
     if (this.closing || this.suspended || this.state.session?.status !== 'active' || this.state.route?.status !== 'starting') return this.snapshot();
     this.state.route.status = 'running';
     this.state.route.message = this.routeRunningMessage();
@@ -1251,9 +1267,9 @@ export class Controller extends EventEmitter {
     if (!this.library) throw new Error('Saved routes are unavailable.');
     if (!this.plannedRoute) throw new Error('Plan or import a route first.');
     // A recorded track plays in whichever mode is chosen, so save it with that one.
-    if (this.plannedRoute.provider === 'gpx' && MODES[mode]) this.plannedRoute = { ...this.plannedRoute, mode };
-    const record = await this.library.save(this.plannedRoute, name || this.plannedRoute.name || `${this.plannedRoute.kind === 'trip' ? 'Trip' : 'Route'} to ${this.plannedRoute.waypoints.at(-1).label}`);
-    this.plannedRoute = { ...this.plannedRoute, name: record.name };
+    const planned = this.plannedRoute, route = planned.provider === 'gpx' && MODES[mode] ? { ...planned, mode } : planned;
+    const record = await this.library.save(route, name || route.name || `${route.kind === 'trip' ? 'Trip' : 'Route'} to ${route.waypoints.at(-1).label}`);
+    if (this.plannedRoute === planned) this.plannedRoute = { ...route, name: record.name };
     this.state.savedRoutes = this.library.list();
     this.notify(); return this.snapshot();
   }
@@ -1293,101 +1309,109 @@ export class Controller extends EventEmitter {
     if (input.id != null && (typeof input.id !== 'string' || !this.state.savedPlaces.some(p => p.id === input.id))) throw new Error('Saved place no longer exists.');
     const record = { id: input.id || randomUUID(), ...point };
     if (!input.id && this.state.savedPlaces.length >= 100) throw new Error('You can save up to 100 places.');
-    this.state.savedPlaces = [record, ...this.state.savedPlaces.filter(p => p.id !== record.id)];
-    await this.persist(); this.notify(); return this.snapshot();
+    return this.keep('savedPlaces', [record, ...this.state.savedPlaces.filter(p => p.id !== record.id)]);
   }
-  async deletePlace(id) {
-    this.state.savedPlaces = this.state.savedPlaces.filter(p => p.id !== id);
-    await this.persist(); this.notify(); return this.snapshot();
+  async deletePlace(id) { return this.keep('savedPlaces', this.state.savedPlaces.filter(p => p.id !== id)); }
+  // Shows a change only if it could also be saved.
+  async keep(key, next) {
+    const previous = this.state[key];
+    this.state[key] = next;
+    try { await this.persist(); }
+    catch (error) { if (this.state[key] === next) this.state[key] = previous; throw error; }
+    this.notify(); return this.snapshot();
   }
   async updatePreferences(input) {
     if (!input || typeof input !== 'object') throw new Error('Invalid preferences.');
+    // Checked and saved as a whole before anything takes effect.
+    const preferences = structuredClone(this.state.preferences);
     if (input.restoreOnQuit != null) {
       if (typeof input.restoreOnQuit !== 'boolean') throw new Error('Invalid quit preference.');
-      this.state.preferences.restoreOnQuit = input.restoreOnQuit;
+      preferences.restoreOnQuit = input.restoreOnQuit;
     }
     if (input.autoResume != null) {
       if (typeof input.autoResume !== 'boolean') throw new Error('Invalid route resume preference.');
-      this.state.preferences.autoResume = input.autoResume;
-      if (!input.autoResume) this.stopWaitingToResume();
+      preferences.autoResume = input.autoResume;
     }
-    if (input.geocoderUrl != null) this.state.preferences.geocoderUrl = geocoderUrl(text(input.geocoderUrl));
+    if (input.geocoderUrl != null) preferences.geocoderUrl = geocoderUrl(text(input.geocoderUrl));
     if (input.onboardingComplete != null) {
       if (typeof input.onboardingComplete !== 'boolean') throw new Error('Invalid onboarding preference.');
-      this.state.preferences.onboardingComplete = input.onboardingComplete;
+      preferences.onboardingComplete = input.onboardingComplete;
     }
     if (input.hostPlatform != null) {
       if (!['mac', 'windows', 'linux'].includes(input.hostPlatform)) throw new Error('Invalid computer platform.');
-      this.state.preferences.hostPlatform = input.hostPlatform;
+      preferences.hostPlatform = input.hostPlatform;
     }
     if (input.phonePlatform != null) {
       if (!['ios', 'android'].includes(input.phonePlatform)) throw new Error('Invalid phone platform.');
-      this.state.preferences.phonePlatform = input.phonePlatform;
+      preferences.phonePlatform = input.phonePlatform;
     }
     if (input.theme != null) {
       if (!['system', 'dark', 'light'].includes(input.theme)) throw new Error('Invalid theme.');
-      this.state.preferences.theme = input.theme;
+      preferences.theme = input.theme;
     }
     if (input.drift != null) {
       if (!Object.hasOwn(DRIFT_LEVELS, input.drift)) throw new Error('Invalid drift setting.');
-      this.state.preferences.drift = input.drift;
+      preferences.drift = input.drift;
     }
     if (input.notifications != null) {
       if (typeof input.notifications !== 'object') throw new Error('Invalid notification settings.');
-      const next = { ...this.state.preferences.notifications };
+      const next = { ...preferences.notifications };
       for (const [key, value] of Object.entries(input.notifications)) {
         if (!['enabled', ...NOTIFICATION_TYPES].includes(key) || typeof value !== 'boolean') throw new Error('Invalid notification setting.');
         next[key] = value;
       }
-      this.state.preferences.notifications = next;
+      preferences.notifications = next;
     }
     if (input.routeMode != null) {
       if (!MODES[input.routeMode]) throw new Error('Invalid travel mode.');
-      this.state.preferences.routeMode = input.routeMode;
+      preferences.routeMode = input.routeMode;
     }
     if (input.realisticMotion != null) {
       if (typeof input.realisticMotion !== 'boolean') throw new Error('Invalid realistic motion preference.');
-      this.state.preferences.realisticMotion = input.realisticMotion;
+      preferences.realisticMotion = input.realisticMotion;
     }
     if (input.rushHour != null) {
       if (typeof input.rushHour !== 'boolean') throw new Error('Invalid typical traffic preference.');
       this.assertNotScheduled();
-      this.state.preferences.rushHour = input.rushHour;
-      // Applies to a drive in progress too.
-      if (this.motion && this.routeLocked() && this.state.route.kind !== 'wander') {
-        this.motion.setOptions({ departAt: this.trafficClock() });
-        this.state.route.remainingSeconds = this.motion.remainingSeconds();
-      }
+      preferences.rushHour = input.rushHour;
     }
     if (input.routeSpeeds != null) {
       if (typeof input.routeSpeeds !== 'object') throw new Error('Invalid route speeds.');
-      const speeds = { ...this.state.preferences.routeSpeeds };
+      const speeds = { ...preferences.routeSpeeds };
       for (const [mode, mph] of Object.entries(input.routeSpeeds)) {
         if (!MODES[mode] || !Number.isFinite(mph)) throw new Error('Invalid route speed.');
         speeds[mode] = clampSpeedMph(mode, mph);
       }
-      this.state.preferences.routeSpeeds = speeds;
+      preferences.routeSpeeds = speeds;
     }
     if (input.gateMinutes != null) {
       if (!Number.isFinite(input.gateMinutes)) throw new Error('Invalid gate wait.');
-      this.state.preferences.gateMinutes = clampGateMinutes(input.gateMinutes);
+      preferences.gateMinutes = clampGateMinutes(input.gateMinutes);
     }
     if (input.wanderRadius != null) {
       if (!Number.isFinite(input.wanderRadius)) throw new Error('Invalid wander radius.');
-      this.state.preferences.wanderRadius = Math.min(WANDER_RADIUS_METERS.max, Math.max(WANDER_RADIUS_METERS.min, input.wanderRadius));
+      preferences.wanderRadius = Math.min(WANDER_RADIUS_METERS.max, Math.max(WANDER_RADIUS_METERS.min, input.wanderRadius));
     }
     if (input.travelGuardrails != null) {
       if (typeof input.travelGuardrails !== 'boolean') throw new Error('Invalid travel guardrails setting.');
       this.assertNotScheduled();
-      this.state.preferences.travelGuardrails = input.travelGuardrails;
-      if (input.travelGuardrails) this.guardCurrentSpeed();
+      preferences.travelGuardrails = input.travelGuardrails;
     }
     if (input.dismissWifiPrompt != null) {
       if (typeof input.dismissWifiPrompt !== 'string' || input.dismissWifiPrompt.length > 200) throw new Error('Invalid phone.');
-      const dismissed = this.state.preferences.dismissedWifiPrompts || [];
-      this.state.preferences.dismissedWifiPrompts = [input.dismissWifiPrompt, ...dismissed.filter(id => id !== input.dismissWifiPrompt)].slice(0, 20);
+      const dismissed = preferences.dismissedWifiPrompts || [];
+      preferences.dismissedWifiPrompts = [input.dismissWifiPrompt, ...dismissed.filter(id => id !== input.dismissWifiPrompt)].slice(0, 20);
     }
-    await this.persist();
+    await this.keep('preferences', preferences);
+    if (input.autoResume === false) this.stopWaitingToResume();
+    // Applies to a drive in progress too. The bar stays where it is and moves at the new pace from here.
+    if (input.rushHour != null && this.motion && this.routeLocked() && this.state.route.kind !== 'wander') {
+      const progress = this.progress();
+      this.motion.setOptions({ departAt: this.trafficClock() });
+      this.state.route.remainingSeconds = this.motion.remainingSeconds();
+      if (progress < 1) this.totalSeconds = this.state.route.remainingSeconds / (1 - progress);
+    }
+    if (input.travelGuardrails) this.guardCurrentSpeed();
     if (input.drift != null) await this.applyDriftPreference();
     this.notify(); return this.snapshot();
   }
@@ -1398,6 +1422,8 @@ export class Controller extends EventEmitter {
     if (this.driftSigma()) { if (this.drift) this.drift.sigma = this.driftSigma(); else this.startDrift(current); return; }
     this.stopDrift();
     while (this.routeUpdate) await this.routeUpdate.catch(() => {});
+    // The place, the phone or this setting can have changed while the last update finished.
+    if (this.state.session !== current || current.status !== 'active' || !current.anchor || this.routeLocked() || this.state.busy || this.closing || this.driftSigma()) return;
     await this.sendHeldPoint(current, { ...current.anchor });
     current.message = current.platform === 'ios' ? 'Sending the selected location every second while the phone stays connected.' : 'The phone helper sends the selected location every two seconds.';
   }
@@ -1410,5 +1436,6 @@ export class Controller extends EventEmitter {
     if (this.scanning) await this.scanning.catch(() => {});
     await this.unfinished?.queue.catch(() => {});
     await Promise.allSettled([...Object.values(this.adapters), ...(this.successor ? [this.successor] : [])].map(adapter => adapter.dispose(options)));
+    await this.store.queue?.catch(() => {});
   }
 }

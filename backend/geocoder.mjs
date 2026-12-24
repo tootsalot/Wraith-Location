@@ -25,7 +25,8 @@ export class Geocoder {
     if (this.inflight.size >= 3) throw new Error('Please wait for the current search to finish.');
     const endpoint = this.endpoint;
     const job = this.queue.catch(() => {}).then(async () => {
-      const delay = Math.max(0, this.interval - (Date.now() - this.lastRequest));
+      // Never longer than the interval, even when the computer's clock was set back.
+      const delay = Math.min(this.interval, Math.max(0, this.interval - (Date.now() - this.lastRequest)));
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       this.lastRequest = Date.now();
       const url = new URL(endpoint);

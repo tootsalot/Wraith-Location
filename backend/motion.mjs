@@ -208,9 +208,12 @@ export class Motion {
       // occasional lights or crossings on slower roads. A recorded track's own speeds
       // already include its stops.
       for (const turn of this.turns) if (turn.angle >= 60 && !this.findZone(turn.at).recorded) candidates.push({ at: turn.at, chance: 0.3 });
+      // The spacing carries on from one stretch to the next, because most are shorter than it.
+      let at = null;
       for (const zone of this.zones) {
-        if (zone.recorded || this.mode === 'drive' && zone.limitMps != null && zone.limitMps > 22) continue;
-        for (let at = zone.from + this.between(300, 900); at < zone.to; at += this.between(500, 1300)) candidates.push({ at, chance: 0.15 });
+        if (zone.recorded || this.mode === 'drive' && zone.limitMps != null && zone.limitMps > 22) { at = null; continue; }
+        at ??= zone.from + this.between(300, 900);
+        for (; at < zone.to; at += this.between(500, 1300)) candidates.push({ at, chance: 0.15 });
       }
     }
     candidates.sort((a, b) => a.at - b.at);
@@ -267,7 +270,7 @@ export class Motion {
     const [low, high] = this.spec.cruise;
     const ratio = low + (high - low) * Math.min(1, Math.max(0, (factor - 0.75) / 0.75));
     const cruise = top * ratio;
-    return zone?.posted && this.mode === 'bike' ? Math.min(cruise, zone.limitMps) : cruise;
+    return zone?.posted && zone.limitMps != null && this.mode === 'bike' ? Math.min(cruise, zone.limitMps) : cruise;
   }
   turnSpeed(turn) { return Math.sqrt(this.spec.lateral * turn.radius); }
   // Highest speed now that still lets us slow comfortably for everything ahead.

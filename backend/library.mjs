@@ -45,9 +45,10 @@ export class RouteLibrary {
     if (!route) throw new Error('That saved route no longer exists.');
     return structuredClone(route);
   }
-  async persist(routes) {
-    const snapshot = JSON.stringify({ schemaVersion: 1, routes: routes.map(storedRoute) });
+  // `edit` gets the routes as earlier changes left them, so two quick changes both count.
+  async change(edit) {
     const operation = this.queue.catch(() => {}).then(async () => {
+      const routes = edit(this.routes), snapshot = JSON.stringify({ schemaVersion: 1, routes: routes.map(storedRoute) });
       await mkdir(dirname(this.path), { recursive: true });
       await writeFile(`${this.path}.tmp`, snapshot, { mode: 0o600 });
       await rename(`${this.path}.tmp`, this.path);
@@ -58,17 +59,21 @@ export class RouteLibrary {
   }
   async save(route, name) {
     const record = { ...normalizeRoute(route), id: randomUUID(), name: text(name, 'Saved route', 120), savedAt: new Date().toISOString() };
-    const routes = [record, ...this.routes];
-    if (routes.length > MAX_SAVED_ROUTES) throw new Error(`You can save up to ${MAX_SAVED_ROUTES} routes. Delete one first.`);
-    if (routes.reduce((sum, item) => sum + item.coordinates.length, 0) > MAX_LIBRARY_POINTS) throw new Error('The route library is full. Delete a long route first.');
-    await this.persist(routes);
+    await this.change(saved => {
+      const routes = [record, ...saved];
+      if (routes.length > MAX_SAVED_ROUTES) throw new Error(`You can save up to ${MAX_SAVED_ROUTES} routes. Delete one first.`);
+      if (routes.reduce((sum, item) => sum + item.coordinates.length, 0) > MAX_LIBRARY_POINTS) throw new Error('The route library is full. Delete a long route first.');
+      return routes;
+    });
     return record;
   }
   async rename(id, name) {
-    this.get(id);
-    await this.persist(this.routes.map(route => route.id === id ? { ...route, name: text(name, route.name, 120) } : route));
+    await this.change(routes => {
+      if (!routes.some(route => route.id === id)) throw new Error('That saved route no longer exists.');
+      return routes.map(route => route.id === id ? { ...route, name: text(name, route.name, 120) } : route);
+    });
   }
-  async delete(id) { await this.persist(this.routes.filter(route => route.id !== id)); }
+  async delete(id) { await this.change(routes => routes.filter(route => route.id !== id)); }
 }
 
 // The route that was playing when Wraith closed, so it can offer to continue. The path is written

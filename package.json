@@ -1,6 +1,6 @@
 {
   "name": "wraith",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": true,
   "description": "Choose a place. Set your phone's location over USB or Wi-Fi.",
   "author": "Tootsalot",
@@ -74,8 +74,7 @@
     "beforePack": "./scripts/check-resources.mjs",
     "mac": {
       "target": [
-        "dmg",
-        "zip"
+        "dmg"
       ],
       "category": "public.app-category.developer-tools",
       "identity": null,

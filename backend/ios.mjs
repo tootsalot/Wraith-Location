@@ -3,6 +3,11 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
+// A timeout here ends the helper, and any live location with it, so each limit is longer than the
+// helper's own limits for that request together (the constants at the top of sidecar/ios_bridge.py).
+// Requests can first wait for a dozing iPhone to answer the last update, and for a stream to close.
+const LIMITS = { discover: 30_000, findOnWifi: 45_000, enableWifi: 90_000, prepare: 240_000, set: 300_000, update: 80_000, clear: 300_000, reset: 25_000, quit: 14_000, restoreAndQuit: 60_000 };
+
 /** Persistent, private stdio bridge. No shell, network listener, or implicit device selection. */
 export class IosAdapter {
   constructor({ rootPath, resourcesPath, runner, onSessionEnd = () => {}, onLocationRefresh = () => {}, now = () => Date.now() } = {}) {
@@ -94,7 +99,8 @@ export class IosAdapter {
       if (message.ok === true) request.resolve(message.result);
       else request.reject(new Error(message.error || 'The iPhone operation failed.'));
     });
-    child.stderr.on('data', (data) => { this.stderr = (this.stderr + data.toString()).slice(-3000); });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (data) => { this.stderr = (this.stderr + data).slice(-3000); });
     const ended = (reason) => {
       if (this.child !== child) return;
       this.child = null;
@@ -116,6 +122,8 @@ export class IosAdapter {
     };
     this.endChild = ended;
     child.once('error', (error) => ended(`Cannot start iPhone support: ${error.message}`));
+    // A helper that has just exited closes its pipe first; the exit event says why.
+    child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') ended(`iPhone support stopped listening: ${error.message}`); });
     child.once('exit', (code, signal) => ended(`iPhone support exited (${signal || (code ?? 'unknown')}).${this.stderr ? ` ${this.stderr.trim()}` : ''}`));
   }
 
@@ -142,7 +150,7 @@ export class IosAdapter {
     child.once('exit', () => clearTimeout(force));
   }
 
-  request(method, params = {}, timeout = 30000) {
+  request(method, params = {}, timeout = LIMITS.discover) {
     const operation = this.queue.then(() => this.sendRequest(method, params, timeout));
     this.queue = operation.catch(() => {});
     return operation;
@@ -198,9 +206,7 @@ export class IosAdapter {
   // Looks for one paired iPhone over Wi-Fi, whatever connection is chosen, and changes nothing.
   async findOnWifi(serial) {
     const tailscale = this.tailscaleParams(serial);
-    // A timeout here would end the helper and the live USB location with it, so allow
-    // more than the helper's own limits for the Tailscale and local searches together.
-    const devices = await this.request('discover', {connection: 'wifi', ...tailscale}, tailscale.tailscale ? 30000 : 15000);
+    const devices = await this.request('discover', {connection: 'wifi', ...tailscale}, LIMITS.findOnWifi);
     return devices.find(item => item.connection === 'wifi' && (!serial || item.id === `ios:${serial}`)) || null;
   }
   async prepareWifi(device) {
@@ -217,11 +223,11 @@ export class IosAdapter {
   }
   async enableWifi(device) {
     if (device.connection !== 'usb') throw new Error('Connect this iPhone by USB to enable Wi-Fi.');
-    return this.request('enable-wifi', { ...this.deviceParams(device), ...this.tailscaleParams(device.serial) }, 60_000);
+    return this.request('enable-wifi', { ...this.deviceParams(device), ...this.tailscaleParams(device.serial) }, LIMITS.enableWifi);
   }
-  async prepare(device) { return this.request('prepare', this.deviceParams(device), 180000); }
+  async prepare(device) { return this.request('prepare', this.deviceParams(device), LIMITS.prepare); }
   async set(device, point) { return this.sendTarget('set', device, point); }
-  async sendTarget(method, device, { latitude, longitude, sessionId = null, reconnecting = false }) {
+  async sendTarget(method, device, { latitude, longitude, sessionId = null }) {
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
       throw new Error('Latitude or longitude is invalid.');
     }
@@ -231,7 +237,7 @@ export class IosAdapter {
       acknowledged: false, refreshCount: 0 };
     this.target = target;
     try {
-      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, method === 'update' && params.connection === 'wifi' ? 45000 : reconnecting ? (params.tailscale ? 45000 : 20000) : 60000);
+      const result = await this.request(method, { ...params, latitude, longitude, sessionId, generation: target.generation }, LIMITS[method]);
       if (result?.applied !== true) throw new Error('The iPhone did not acknowledge the location update.');
       if (target.endError) throw new Error(target.endError);
       if (this.target === target && !this.disposing) {
@@ -258,7 +264,7 @@ export class IosAdapter {
     const params = this.deviceParams(device);
     this.target = null;
     this.invalidateDeviceCache();
-    const result = await this.request('clear', params, 30000);
+    const result = await this.request('clear', params, LIMITS.clear);
     if (result?.cleared !== true) throw new Error('The iPhone did not acknowledge the restore command.');
     if (this.activeDeviceId === device.id) this.activeDeviceId = null;
     this.activeTarget = null;
@@ -268,7 +274,7 @@ export class IosAdapter {
     if (this.activeDeviceId !== device.id || this.activeTarget?.sessionId !== point.sessionId) throw new Error('The iPhone route session is no longer active. Reconnect this phone.');
     // Retarget the live stream. Unlike set, the helper skips its reconnect probe,
     // which over Wi-Fi is a two-second network search on every step.
-    return this.sendTarget('update', device, { ...point, reconnecting: true });
+    return this.sendTarget('update', device, point);
   }
   async reset(device) {
     const params = this.deviceParams(device);
@@ -279,7 +285,7 @@ export class IosAdapter {
     this.invalidateDeviceCache();
     if (!this.child) return { reset: true };
     try {
-      const result = await this.request('reset', params, 10000);
+      const result = await this.request('reset', params, LIMITS.reset);
       if (result?.reset !== true) throw new Error('The iPhone transport did not acknowledge its reset.');
       return result;
     } catch (error) {
@@ -296,18 +302,14 @@ export class IosAdapter {
     this.target = null;
     this.invalidateDeviceCache();
     this.disposePromise = (async () => {
-      let timer;
       try {
         if (this.child) {
-          await Promise.race([
-            this.request('shutdown', { restore: restore !== false }, 14000),
-            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('iPhone shutdown timed out; location state is unknown.')), 15000); }),
-          ]);
+          // Not through the queue: the helper answers this while another request still waits for the phone.
+          await this.sendRequest('shutdown', { restore: restore !== false }, restore !== false ? LIMITS.restoreAndQuit : LIMITS.quit);
           this.activeDeviceId = null;
           this.activeTarget = null;
         }
       } finally {
-        clearTimeout(timer);
         this.closed = true;
         this.terminate('iPhone support closed; location state is unknown unless a restore command completed.');
       }

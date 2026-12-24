@@ -3,6 +3,17 @@
 Results of checks run on real builds. Automated tests use simulated phones; real-device
 results are in [hardware-test-matrix.md](hardware-test-matrix.md).
 
+## 0.6.2 (Windows x64)
+
+| Check | Result |
+| --- | --- |
+| `bash scripts/check.sh` | "All checks passed.": 334 tests pass with none skipped, including the iPhone helper's own tests, and the interface builds. |
+| `npm run test:renderer-session` | Passes with a fake phone in the real app window on Linux. |
+| Interface in a browser | Changing stops while a route is planned asks to plan again, and a **Leave at** time that has passed is refused. Latitude 95 is refused. No page errors. |
+| Long GPX tracks | A 60,000 point track imports in about 0.3 seconds, down from 1.4, and 1,200 random tracks simplify to exactly the same points as before. |
+| From source | The user ran 0.6.2 from source on Windows and reported that it works great (December 2026). |
+| Release check | `scripts/release-notes.mjs --tag v0.6.2` matches package.json and CHANGELOG.md. |
+
 ## 0.6.1 (Windows x64)
 
 | Check | Result |

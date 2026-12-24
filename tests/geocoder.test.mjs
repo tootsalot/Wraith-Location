@@ -25,3 +25,11 @@ test('malformed coordinates from remote service are never offered as places', as
   const geocoder = new Geocoder({ intervalMs: 0, fetchImpl: async () => new Response(JSON.stringify({ features: [{ geometry: { coordinates: [0, 999] } }, { geometry: { coordinates: [0, 0] }, properties: {} }] })) });
   const places = await geocoder.search('Equator'); assert.equal(places.length, 1); assert.equal(places[0].longitude, 0);
 });
+
+test('a clock set back does not hold up the next search', async () => {
+  const geo = new Geocoder({ intervalMs: 5, fetchImpl: async () => new Response(JSON.stringify({ features: [] })) });
+  geo.lastRequest = Date.now() + 3_600_000;
+  const began = performance.now();
+  await geo.search('Union Station');
+  assert.ok(performance.now() - began < 1000);
+});

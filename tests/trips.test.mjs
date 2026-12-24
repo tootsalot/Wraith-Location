@@ -230,3 +230,13 @@ test('restoring the real location or discarding ends the offer to continue', asy
   assert.equal((await fixture(t, { dir })).c.state.unfinished, null);
   await assert.rejects(next.c.continueUnfinished({ deviceId: 'ios:1' }), /no unfinished route/);
 });
+
+test('a finished trip restores at its end instead of replaying the last leg', async () => {
+  const trip = await fakeRouter().router.plan([cafe, { ...park, mode: 'walk', stayMinutes: 1 }, { ...pier, mode: 'drive' }], { mode: 'walk' });
+  const motion = createRouteMotion(trip, { realistic: true, seed: 1 });
+  while (!motion.done) motion.step(10);
+  const resumed = restorePosition(createRouteMotion(trip, { realistic: true, seed: 1 }), savePosition(motion));
+  assert.ok(Math.abs(resumed.distance - motion.distance) < 1);
+  resumed.step(1);
+  assert.equal(resumed.done, true);
+});

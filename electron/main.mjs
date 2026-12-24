@@ -115,6 +115,8 @@ async function boot() {
     if (window && !window.isDestroyed() && window.isFocused() && !window.isMinimized()) return;
     const notification = new Notification({ title, body });
     shownNotifications.add(notification);
+    // Windows doesn't always say when a notification is gone, so only the newest are kept.
+    if (shownNotifications.size > 20) shownNotifications.delete(shownNotifications.values().next().value);
     const release = () => shownNotifications.delete(notification);
     notification.on('click', () => {
       release();
@@ -202,7 +204,7 @@ async function boot() {
   for (const [method, handler] of Object.entries(handlers)) ipcMain.handle(`wraith:${method}`, async (event, value) => {
     const senderUrl = event.senderFrame?.url || '';
     const trusted = window && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame &&
-      (devUrl ? new URL(senderUrl).origin === devUrl : senderUrl.startsWith('wraith://app/'));
+      senderUrl.startsWith(devUrl ? `${devUrl}/` : 'wraith://app/');
     if (!trusted) return { ok: false, error: 'Untrusted request.' };
     try { return { ok: true, data: await handler(value) }; }
     catch (error) { return { ok: false, error: error.message || 'Operation failed.' }; }
@@ -220,7 +222,7 @@ async function boot() {
     return { action: 'deny' };
   });
   window.webContents.on('render-process-gone', () => {
-    if (controller.state.session) controller.sessionEnded({ deviceId: controller.state.session.deviceId, retry: false, error: 'The interface stopped unexpectedly. Reopen Wraith and retry or restore the phone location.' });
+    if (controller.state.session) controller.sessionEnded({ deviceId: controller.state.session.deviceId, retry: false, error: 'The interface stopped unexpectedly. Reopen Wraith and retry or restore the phone location.' }).catch(() => {});
   });
   window.once('ready-to-show', () => window.show());
   window.on('close', event => { if (!quitting) { event.preventDefault(); app.quit(); } });
@@ -247,7 +249,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (quitPending) return;
   quitPending = true;
-  finishQuit().finally(() => { quitPending = false; closing = false; });
+  finishQuit().catch(error => dialog.showErrorBox('Wraith could not close', error.message)).finally(() => { quitPending = false; closing = false; });
 });
 
 async function finishQuit() {
@@ -272,7 +274,10 @@ async function finishQuit() {
       if (answer.response !== 1) return;
     }
   }
-  if (controller.state.session) await controller.sessionEnded({ deviceId: controller.state.session.deviceId, retry: false, error: 'Wraith quit without confirming restoration. Reconnect this phone and choose Retry location or Restore.' });
+  // The saved session already says the phone has a location, so a full disk must not keep Wraith open.
+  if (controller.state.session) await controller.sessionEnded({ deviceId: controller.state.session.deviceId, retry: false, error: controller.state.preferences.restoreOnQuit
+    ? 'Wraith quit without confirming restoration. Reconnect this phone and choose Retry location or Restore.'
+    : 'Wraith closed while this location was on. Choose Retry location to continue or Restore to go back to your real one.' }).catch(() => {});
   clearInterval(poll);
   if (wakeLock != null) { powerSaveBlocker.stop(wakeLock); wakeLock = null; }
   await Promise.race([controller.dispose({ restore: false }), new Promise(resolve => setTimeout(resolve, 6000))]);

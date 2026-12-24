@@ -21,7 +21,8 @@ function speedMap(data) {
     const points = lines[i]?.slice(step.from_index, step.to_index + 1) || [];
     for (let j = 1; j < points.length; j++) {
       const [a, b] = [points[j - 1], points[j]], pieces = Math.max(1, Math.ceil(distanceBetween(a, b) / SAMPLE_METERS));
-      for (let k = 0; k <= pieces; k++) add([a[0] + (b[0] - a[0]) * k / pieces, a[1] + (b[1] - a[1]) * k / pieces], step.distance / step.time);
+      // Points shared by two pieces count once.
+      for (let k = j === 1 ? 0 : 1; k <= pieces; k++) add([a[0] + (b[0] - a[0]) * k / pieces, a[1] + (b[1] - a[1]) * k / pieces], step.distance / step.time);
     }
   }));
   return cells;
@@ -29,7 +30,9 @@ function speedMap(data) {
 
 function speedNear(cells, point) {
   let best = null, nearest = MATCH_METERS;
-  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (const [at, speed] of cells.get(cell(point, x, y)) || []) {
+  // Cells get narrower away from the equator, so more of them are within reach.
+  const reach = Math.min(20, Math.ceil(MATCH_METERS / (CELL_DEGREES * 111320 * Math.cos(point[1] * Math.PI / 180))));
+  for (let x = -reach; x <= reach; x++) for (let y = -1; y <= 1; y++) for (const [at, speed] of cells.get(cell(point, x, y)) || []) {
     const meters = distanceBetween(point, at);
     if (meters < nearest) { nearest = meters; best = speed; }
   }

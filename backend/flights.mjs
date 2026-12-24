@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { USER_AGENT } from './version.mjs';
 import { FLIGHT_LIMITS, GpsDrift } from './motion.mjs';
-import { bearing, distanceBetween, measurePath, offsetPoint, pointAlong } from './geo.mjs';
+import { bearing, distanceBetween, measurePath, offsetPoint, pointAlong, pointBetween } from './geo.mjs';
 import { airPath, normalizeRoute } from './routing.mjs';
 
 const FLIGHT_DATA_URL = 'https://api.adsb.lol';
@@ -90,18 +90,26 @@ export class FlightTracker {
     // Times in the trace are the server's, and its newest position can be a minute or more old.
     const start = data.timestamp * 1000 + this.clockGap, samples = [];
     for (const [seconds, lat, lon, altitude, gs, track, , rate] of data.trace) {
+      if (!Number.isFinite(seconds)) continue;
       const sample = this.sample({ hex, lat, lon, alt_baro: altitude, gs, track, baro_rate: rate, seen_pos: (this.now() - start) / 1000 - seconds });
       const last = samples.at(-1);
-      if (!sample || sample.ground || (last && sample.at - last.at > TRACE_GAP_MS)) samples.length = 0;
-      if (sample && !sample.ground && sample.track != null && (!samples.length || sample.at - samples.at(-1).at >= TRACE_STEP_MS)) samples.push(sample);
+      if (!sample) continue;
+      if (sample.ground || (last && sample.at - last.at > TRACE_GAP_MS)) samples.length = 0;
+      if (!sample.ground && sample.track != null && (!samples.length || sample.at - samples.at(-1).at >= TRACE_STEP_MS)) samples.push(sample);
     }
     return samples;
   }
+  async downloadRoutes() {
+    const body = await this.request(ROUTE_LIST_URL, 60);
+    try { return `\n${await unpack(body, { maxOutputLength: MAX_ROUTE_LIST })}`; } catch { throw new Error('adsb.lol returned an unreadable list of airline routes. Try again in a minute.'); }
+  }
   // The airports each flight usually flies between, such as ['KSMF', 'KPHX'].
   async routes(callsigns) {
-    if (!this.routeList || this.now() - this.routeList.at > ROUTE_LIST_MS) this.routeList = { at: this.now(), body: await this.request(ROUTE_LIST_URL, 60) };
-    let rows;
-    try { rows = (await unpack(this.routeList.body, { maxOutputLength: MAX_ROUTE_LIST })).toString(); } catch { this.routeList = null; throw new Error('adsb.lol returned an unreadable list of airline routes. Try again in a minute.'); }
+    if (!this.routeList || this.now() - this.routeList.at > ROUTE_LIST_MS) {
+      const list = this.routeList = { at: this.now(), rows: this.downloadRoutes() };
+      list.rows.catch(() => { if (this.routeList === list) this.routeList = null; });
+    }
+    const rows = await this.routeList.rows;
     return new Map(callsigns.map(callsign => {
       const start = rows.indexOf(`\n${callsign},`);
       return [callsign, start < 0 ? [] : rows.slice(start + 1, rows.indexOf('\n', start + 1) >>> 0).trim().split(',').at(-1).split('-')];
@@ -139,6 +147,7 @@ const NEAR_AIRPORT_METERS = 120000;
 const DEPARTED_METERS = 150000; // Farther out, a plane with this number may be on an earlier leg elsewhere.
 const JOIN_METERS = 3000; // The takeoff run joins the plane's own track at least this far past the runway.
 const FINAL_METERS = 6000; // The track ends this far before the runway; the airport map does the rest.
+const BARE_RUNWAY_METERS = 2000; // The takeoff run at an airport without a usable map.
 const LOST_SECONDS = 240, LOST_NEAR_METERS = 40000, RECKON_END_METERS = 30000;
 const TRACE_GAP_MS = 600_000, TRACE_STEP_MS = 10_000;
 const METERS_PER_DEGREE = 111320; // As in offsetPoint.
@@ -171,11 +180,13 @@ export class FollowedFlight {
   get holding() { return this.stage === 'departing' && !this.joined && this.along >= this.hold; }
   get diverted() { return Boolean(this.landedAt && this.landedAt !== this.to); }
   setOptions() {} // The plane sets the speed.
+  // The gate the route was planned with, if that airport has a map.
+  plannedGate(end) { return this.route.profile.flights?.[0]?.[end]?.gate ?? null; }
   // How far along the route as drawn the phone is, to continue there without the plane.
   routeDistance() {
     if (this.stage === 'gate') return 0;
     if (this.stage === 'departing') return this.along;
-    const flown = measurePath(this.flown.coordinates);
+    const flown = this.flownPath ??= measurePath(this.flown.coordinates);
     if (this.stage === 'arriving') return Math.max(0, flown.distanceMeters - this.metersLeft());
     // The nearest point of the route in the air.
     let best = { meters: Infinity, distance: 0 };
@@ -228,7 +239,8 @@ export class FollowedFlight {
     }
     if (sample.ground) {
       const near = await this.airports.near(sample);
-      if (near && !this.landing) this.land(near.icao === this.to.icao ? this.to : await this.airports.read(near.icao));
+      const airport = near && !this.landing && (near.icao === this.to.icao ? this.to : await this.airports.read(near.icao));
+      if (airport && !this.landing) this.land(airport);
       return;
     }
     const seconds = (sample.at - last.at) / 1000;
@@ -244,11 +256,13 @@ export class FollowedFlight {
   }
   // The runway end that fits the plane best, from its position and direction soon after takeoff.
   depart(sample) {
-    const { gate } = this.route.profile.flights[0].departure;
     const close = distanceBetween([this.from.lon, this.from.lat], place(sample)) < 25000;
-    this.takeoff = this.from.ground('departure', { heading: close ? sample.track : bearing([this.from.lon, this.from.lat], place(sample)), gate, near: this.at, on: close ? sample : null, random: this.random });
+    const heading = close && sample.track != null ? sample.track : bearing([this.from.lon, this.from.lat], place(sample));
+    // Without a usable map, the plane takes off from where the route starts.
+    this.takeoff = this.from.ground('departure', { heading, gate: this.plannedGate('departure'), near: this.at, on: close ? sample : null, random: this.random }) ??
+      { airport: this.from.iata ?? this.from.icao, heading, runwayIndex: null, coordinates: [place(this.at), place(offsetPoint(this.at, Math.sin(heading * Math.PI / 180) * BARE_RUNWAY_METERS, Math.cos(heading * Math.PI / 180) * BARE_RUNWAY_METERS))] };
     this.path = measurePath(this.takeoff.coordinates); this.along = 0;
-    this.runway = this.path.cumulative[this.takeoff.runwayIndex];
+    this.runway = this.path.cumulative[this.takeoff.runwayIndex ?? 0];
     this.hold = Math.max(this.runway / 2, this.runway - HOLD_SHORT_METERS);
     this.joined = null; this.stage = 'departing';
     this.redraw();
@@ -257,20 +271,26 @@ export class FollowedFlight {
   join() {
     const end = this.takeoff.coordinates.at(-1);
     const index = this.samples.findIndex(sample => distanceBetween(end, place(sample)) >= JOIN_METERS && sample.track != null);
-    if (index < 0) return;
-    this.samples.splice(0, index);
+    if (index >= 0) this.samples.splice(0, index);
+    else if (!this.landing) return;
+    else {
+      // It landed before it was heard clear of the runway, so the way to the other airport is a guess.
+      const runway = this.landing.coordinates[0], meters = distanceBetween(end, runway);
+      if (meters < JOIN_METERS) { this.done = true; return; } // It never left this airport.
+      this.samples = [{ ...this.samples.at(-1), ...pointBetween(end, runway, Math.max(0.5, 1 - FINAL_METERS / meters)), at: this.now(), track: null, speed: null, climb: null }];
+    }
     this.joined = this.samples[0];
-    this.departure = [...this.takeoff.coordinates, ...airPath(end, place(this.joined), this.takeoff.heading, this.joined.track)];
+    this.departure = [...this.takeoff.coordinates, ...airPath(end, place(this.joined), this.takeoff.heading, this.joined.track).slice(1)];
     this.path = measurePath(this.departure);
     this.redraw();
   }
   land(airport) {
     const last = this.samples.at(-1), center = [airport.lon, airport.lat], close = last.track != null && distanceBetween(place(last), center) < 15000;
-    const gate = airport === this.to ? this.route.profile.flights[0].arrival.gate : null;
+    const gate = airport === this.to ? this.plannedGate('arrival') : null;
     // The planned end, because the next leg of a trip starts there.
     const gateway = named(airport === this.to ? this.route.coordinates.at(-1) : center);
     const ground = airport.ground('arrival', { heading: close ? last.track : bearing(place(last), center), gate, near: gateway, on: close ? last : null, random: this.random });
-    this.landing = ground ?? { airport: airport.iata ?? airport.icao, coordinates: [center], heading: null };
+    this.landing = ground ?? bareLanding(airport);
     this.landedAt = airport;
     // Keep the last position far enough out to line up from.
     this.retrack(() => { while (this.samples.length > 1 && this.samples.at(-1) !== this.joined && distanceBetween(place(this.samples.at(-1)), this.landing.coordinates[0]) < FINAL_METERS) this.samples.pop(); });
@@ -290,17 +310,18 @@ export class FollowedFlight {
   trackPoint(at) {
     const { samples } = this, last = samples.at(-1);
     if (at >= last.at) {
-      const ahead = measurePath([place(last), [this.to.lon, this.to.lat]]);
+      const goal = [this.to.lon, this.to.lat], ahead = distanceBetween(place(last), goal);
       // Far from the destination, a plane last heard while climbing has sped up since.
-      const speed = ahead.distanceMeters > NEAR_AIRPORT_METERS ? Math.max(last.speed ?? 0, FALLBACK_MPS) : last.speed || FALLBACK_MPS;
-      return pointAlong(ahead, (at - last.at) / 1000 * speed);
+      const speed = ahead > NEAR_AIRPORT_METERS ? Math.max(last.speed ?? 0, FALLBACK_MPS) : last.speed || FALLBACK_MPS;
+      return pointBetween(place(last), goal, ahead < 1 ? 0 : Math.min(1, (at - last.at) / 1000 * speed / ahead));
     }
+    if (samples.length === 1) return { latitude: last.latitude, longitude: last.longitude };
     let i = samples.length - 1;
     while (i > 1 && samples[i - 1].at > at) i--;
     const a = samples[i - 1], b = samples[i], seconds = (b.at - a.at) / 1000, t = Math.max(0, (at - a.at) / 1000 / seconds);
     // After a long silence, the straight way between the two positions is the best guess.
     const straight = distanceBetween(place(a), place(b));
-    if (straight > MAX_CURVE_METERS) return pointAlong(measurePath([place(a), place(b)]), straight * t);
+    if (straight > MAX_CURVE_METERS) return pointBetween(place(a), place(b), t);
     // A curve through both positions that leaves and arrives in the plane's own direction.
     const [east, north] = gap(a, b), direct = bearing(place(a), place(b)), speed = Math.hypot(east, north) / seconds;
     const pull = sample => { const angle = (sample.track != null && angleBetween(sample.track, direct) < 100 ? sample.track : direct) * Math.PI / 180; return [Math.sin(angle) * speed * seconds, Math.cos(angle) * speed * seconds]; };
@@ -310,7 +331,8 @@ export class FollowedFlight {
   step(seconds) {
     let remaining = this.done || this.stage === 'gate' ? 0 : seconds;
     const start = this.at;
-    while (remaining > 1e-9 && !this.done) {
+    // A sliver of a step left over from rounding would make the speed meaningless.
+    while (remaining > 1e-4 && !this.done) {
       const h = Math.min(STEP, remaining); remaining -= h;
       const before = this.at;
       if (this.stage === 'departing') this.stepDeparture(h);
@@ -324,8 +346,8 @@ export class FollowedFlight {
     this.totalMeters = this.done ? this.distance : this.distance + this.metersLeft();
     return { distance: this.distance, speedMps: this.speed, waiting: this.waiting, waitSeconds: 0, limitMps: null, posted: false, phase: this.phase(), point: this.point };
   }
-  move(h, target, accel) {
-    this.speed = this.speed < target ? Math.min(target, this.speed + accel * h) : Math.max(target, this.speed - 2.5 * h);
+  move(h, target, accel, decel = 2.5) {
+    this.speed = this.speed < target ? Math.min(target, this.speed + accel * h) : Math.max(target, this.speed - decel * h);
     this.along = Math.min(this.path.distanceMeters, this.along + this.speed * h);
     this.at = pointAlong(this.path, this.along);
   }
@@ -354,7 +376,7 @@ export class FollowedFlight {
     let allowed = d < this.taxiIn ? this.speed : TAXI_MPS;
     if (d < this.touchdown) allowed = Math.max(APPROACH_MPS, brake(this.touchdown - d, APPROACH_MPS, this.slowing));
     else if (d < this.taxiIn) allowed = Math.min(brake(this.touchdown + ROLLOUT_METERS - d, ROLLOUT_MPS, BRAKE_DECEL), brake(this.taxiIn - d, TAXI_MPS, BRAKE_DECEL));
-    this.move(h, Math.min(allowed, brake(total - d + 0.5, 0, d < this.taxiIn ? BRAKE_DECEL : TAXI_DECEL)), TAXI_ACCEL);
+    this.move(h, Math.min(allowed, brake(total - d + 0.5, 0, d < this.taxiIn ? BRAKE_DECEL : TAXI_DECEL)), TAXI_ACCEL, d < this.touchdown ? Math.max(2.5, this.slowing) : 2.5);
     if (total - this.along < 0.3) { this.along = total; this.at = pointAlong(this.path, total); this.speed = 0; this.done = true; }
   }
   metersLeft() {
@@ -408,7 +430,7 @@ export class FollowedFlight {
     add(this.departure ?? this.takeoff.coordinates, { takeoff: this.takeoff.runwayIndex });
     const track = this.arrival ? this.samples.filter(sample => sample.at <= this.clock) : this.samples;
     add(track.slice(this.departure ? 1 : 0).map(place));
-    const landing = this.landing ?? (this.expected ??= this.to.ground('arrival', { heading: bearing([this.from.lon, this.from.lat], [this.to.lon, this.to.lat]), gate: this.route.profile.flights[0].arrival.gate, near: this.route.waypoints[1], random: this.random }));
+    const landing = this.landing ?? (this.expected ??= this.to.ground('arrival', { heading: bearing([this.from.lon, this.from.lat], [this.to.lon, this.to.lat]), gate: this.plannedGate('arrival'), near: this.route.waypoints[1], random: this.random }) ?? bareLanding(this.to));
     const last = this.samples.at(-1);
     add(this.arrival ? this.arrival.slice(0, this.arrival.length - landing.coordinates.length + 1) : airPath(coordinates.at(-1), landing.coordinates[0], last.track ?? this.takeoff.heading, landing.heading));
     marks.threshold = coordinates.length - 1;
@@ -417,13 +439,17 @@ export class FollowedFlight {
     this.flown = normalizeRoute({
       ...this.route, coordinates,
       profile: { spans: [], legs: [0, coordinates.length - 1], flights: [{
-        departure: { ...label(this.takeoff), runwayStart: marks.takeoff },
+        departure: this.takeoff.runwayIndex == null ? null : { ...label(this.takeoff), runwayStart: marks.takeoff },
         arrival: landing.runwayIndex == null ? null : { ...label(landing), runwayStart: marks.threshold, runwayExit: marks.exit },
       }] },
     });
+    this.flownPath = null;
     this.version += 1;
   }
 }
+
+// Where a plane lands at an airport without a usable map: its centre.
+const bareLanding = airport => ({ airport: airport.iata ?? airport.icao, coordinates: [[airport.lon, airport.lat]], heading: null });
 
 // Metres east and north from a to b, the reverse of offsetPoint.
 const gap = (a, b) => {

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.2
+
+- Restore your iPhone's real location even while Wraith is busy sending a point or looking for phones. Those could hold up **Restore** and closing Wraith until they timed out. Wraith also gives slow steps enough time, such as the first download of Apple's developer files.
+- Keep every iPhone in the list when one of them drops off or answers slowly, and give the search over Wi-Fi more time.
+- Show an Android phone over Wi-Fi that still needs you to allow debugging. One that stops answering for a moment now shows as offline and comes back by itself.
+- Keep a route able to continue by itself after a **Resume** that failed.
+- Keep your settings, places and saved routes as they were when Wraith can't write them to disk, and keep both when two changes happen at once.
+- Import GPX files correctly when they have commented-out points, a `>` inside a quoted value, similar attribute names, blank coordinates or points without a time. Damaged files no longer make Wraith hang.
+- Follow a real flight to the end when it lands before a receiver heard it clear of its runway, or uses an airport Wraith can't fully map. One bad position no longer throws away the rest of the takeoff, and the list of airline routes is downloaded once a day instead of being unpacked for every search.
+- Add as many stops for lights and crossings as intended to drives without traffic light data. There were about a third as many as on foot, so those drives and their estimates get a little longer. Routes with traffic light data are unchanged.
+- Keep a bike moving on a road that has a posted limit Wraith doesn't know, and look up the road to a gate again after the service failed once.
+- Match roads that Geoapify shows as busy in places far north or south too.
+- Ask you to plan again when you change the stops while a route is being planned. The map used to show the old path with the new stops.
+- Say so when a **Leave at** or **Arrive by** time passes while the window is open, instead of quietly scheduling it for tomorrow.
+- Show the stops right after you import a GPX file with stops, hide the **Wander** settings in **Library**, keep your place while you type how long to stay, and keep the last change when you move two speed sliders quickly.
+- Make grey and green text easier to read, show which control has the keyboard focus on the map and the phone list, and shorten long text in the playback bar.
+- Import long GPX tracks about four times faster.
+
 ## 0.6.1
 
 - Show Android phones connected by USB on Windows. The Android tool Wraith uses doesn't say on Windows that a phone is on USB, so Wraith hid it, even while it waited for you to allow USB debugging.

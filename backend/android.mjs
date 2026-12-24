@@ -72,6 +72,8 @@ export class AndroidAdapter {
     this.openTailscale = undefined;
     this.reconnectAt = 0;
     this.reconnecting = null;
+    this.reconnectGeneration = 0;
+    this.infos = new Map();
     // Saved addresses answered by another phone, or by one that hasn't allowed this computer.
     this.refusedEndpoints = new Set();
     this.knownUsb = new Set();
@@ -94,8 +96,8 @@ export class AndroidAdapter {
 
   async executable() {
     if (this.adbPath) return this.adbPath;
-    const binary = process.platform === 'win32' ? 'adb.exe' : 'adb';
-    const candidates = this.resourceRoots().map(root => path.join(root, 'adb', `${process.platform}-${process.arch}`, binary));
+    const binary = this.platform === 'win32' ? 'adb.exe' : 'adb';
+    const candidates = this.resourceRoots().map(root => path.join(root, 'adb', `${this.platform}-${process.arch}`, binary));
     if (process.env.WRAITH_ADB_PATH) candidates.unshift(process.env.WRAITH_ADB_PATH);
     for (const candidate of candidates) if (await exists(candidate)) return (this.adbPath = candidate);
     // A developer-provided platform-tools installation is also supported.
@@ -106,7 +108,7 @@ export class AndroidAdapter {
     let result;
     try { result = await this.runner(await this.executable(), args, {timeoutMs, input}); }
     catch (error) {
-      if (error.code === 'ENOENT') throw new Error('Android tools are missing. Run the Android resource preparation script or install Android Platform Tools.');
+      if (error.code === 'ENOENT') throw Object.assign(new Error('Android tools are missing. Run the Android resource preparation script or install Android Platform Tools.'), {code: 'ENOENT'});
       throw error;
     }
     const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim();
@@ -134,8 +136,9 @@ export class AndroidAdapter {
 
   async transports() {
     const {stdout} = await this.command(['devices', '-l']);
-    const devices = [];
-    for (const entry of parseDevices(stdout, this.connection)) {
+    const devices = [], entries = parseDevices(stdout, this.connection);
+    for (const serial of this.infos.keys()) if (!entries.some(entry => entry.serial === serial && entry.adbState === 'device')) this.infos.delete(serial);
+    for (const entry of entries) {
       if (this.connection === 'wifi') {
         if (entry.adbState === 'device') {
           try {
@@ -145,7 +148,8 @@ export class AndroidAdapter {
           } catch { continue; }
         }
         entry.hardwareId = this.knownWifi.get(entry.serial);
-        if (entry.hardwareId) devices.push(entry);
+        // A phone that hasn't allowed this computer can't say which one it is, but it has a prompt to accept.
+        if (entry.hardwareId || entry.adbState === 'unauthorized') devices.push(entry);
         continue;
       }
       if (!entry.usb) {
@@ -171,9 +175,11 @@ export class AndroidAdapter {
   }
 
   async assertConnected(device) {
-    const serial = this.serialOf(device);
-    const transport = (await this.transports()).find(item => item.serial === serial);
+    const selected = this.serialOf(device), transports = await this.transports();
+    // Over Wi-Fi the same phone can come back on another port or under ADB's own alias.
+    const transport = transports.find(item => item.serial === selected) ?? transports.find(item => device.hardwareId && item.hardwareId === device.hardwareId && item.adbState === 'device');
     if (!transport) throw new Error(`This Android phone is not connected over ${this.connection === 'wifi' ? 'Wi-Fi' : 'USB'}. Reconnect it before continuing.`);
+    const {serial} = transport;
     if (`android:${transport.hardwareId || serial}` !== device.id) throw new Error('The phone at this address has changed. Refresh and select it again.');
     if (transport.adbState === 'no-permissions') throw new Error(USB_PERMISSION_HINT);
     if (transport.adbState === 'unauthorized') throw new Error('Unlock the Android phone and accept the USB debugging authorization prompt.');
@@ -181,14 +187,18 @@ export class AndroidAdapter {
     return serial;
   }
 
+  // Asked once per connection: the Android version can't change while the phone stays connected.
   async info(serial) {
+    if (this.infos.has(serial)) return this.infos.get(serial);
     const [sdk, release] = await Promise.all([
       this.shell(serial, ['getprop', 'ro.build.version.sdk']),
       this.shell(serial, ['getprop', 'ro.build.version.release']),
     ]);
     const api = Number(sdk.stdout.trim());
     if (!Number.isInteger(api) || api < 1) throw new Error('Could not determine the Android version.');
-    return {api, osVersion: release.stdout.trim() || `API ${api}`};
+    const info = {api, osVersion: release.stdout.trim() || `API ${api}`};
+    this.infos.set(serial, info);
+    return info;
   }
 
   async readiness(serial, api) {
@@ -229,10 +239,12 @@ export class AndroidAdapter {
     ].filter(item => !this.refusedEndpoints.has(item.endpoint) && !online.some(entry => entry.hardwareId === item.serial || entry.serial === item.endpoint));
     if (!saved.length) return;
     this.reconnectAt = this.now() + RECONNECT_INTERVAL_MS;
+    const generation = this.reconnectGeneration;
     this.reconnecting = (async () => {
       const found = new Set();
       for (const {endpoint, serial, host} of saved) {
         if (found.has(serial) || (host && !await this.tunnel(host))) continue;
+        if (generation !== this.reconnectGeneration) return;
         try {
           const result = await this.command(['connect', endpoint], {timeoutMs: 5000, tolerateFailure: true});
           // Asking again would show the "Allow debugging" prompt on that phone every few seconds.
@@ -276,7 +288,11 @@ export class AndroidAdapter {
           }
         }
         return {...device, osVersion: info.osVersion, state: check.ready ? 'ready' : 'setup-required', detail: check.detail};
-      } catch (error) { return {...device, state: 'setup-required', detail: error.message}; }
+      } catch (error) {
+        // A phone that is slow or just left needs patience, not setup.
+        if (error.code === 'ETIMEDOUT' || /device (?:offline|unauthorized|'[^']*' not found|not found)|error: closed/i.test(error.message)) return {...device, state: 'offline', detail: 'This phone didn\'t answer. Keep it unlocked and connected.'};
+        return {...device, state: 'setup-required', detail: error.message};
+      }
     }));
   }
 
@@ -296,26 +312,30 @@ export class AndroidAdapter {
     const off = 'Neither Tailscale nor Nord Meshnet is connected on this computer. Turn on the one you use, then try again.';
     if (!usable && saved && !tailscale) throw new Error(off);
     if (!usable && !tailscale) throw new Error('Connect your phone to the same Wi-Fi network as this computer first.');
-    const endpoints = [...(tailscale ? [tailscale] : []), ...(usable ? [wifiEndpoint(`${address}:${ADB_PORT}`)] : [])];
+    let endpoints = [...(tailscale ? [tailscale] : []), ...(usable ? [wifiEndpoint(`${address}:${ADB_PORT}`)] : [])];
     await this.command(['-s', serial, 'tcpip', String(ADB_PORT)]);
     // Android restarts adbd here; the location helper keeps running on the phone.
-    let endpoint = null;
+    let endpoint = null, anotherPhone = false;
     for (let attempt = 0; attempt < 4 && !endpoint; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 750));
       for (const candidate of endpoints) {
         // A search that times out on one address must not stop the other from being tried.
         const result = await this.command(['connect', candidate], {timeoutMs: 5000, tolerateFailure: true}).catch(error => { if (error.code === 'ETIMEDOUT') return null; throw error; });
-        if (result && connectSucceeded(result)) { endpoint = candidate; break; }
+        if (!result || !connectSucceeded(result)) continue;
+        // "Already connected" can be a dead connection, and an address can belong to another phone.
+        const identity = await this.shell(candidate, ['getprop', 'ro.serialno'], {timeoutMs: 5000}).then(result => result.stdout.trim(), () => null);
+        if (identity === serial) { endpoint = candidate; break; }
+        await this.command(['disconnect', candidate], {timeoutMs: 5000, tolerateFailure: true}).catch(() => {});
+        if (identity) { anotherPhone = true; endpoints = endpoints.filter(item => item !== candidate); }
       }
     }
+    if (!endpoint && anotherPhone) throw new Error('The Wi-Fi phone does not match the selected USB phone. Staying on USB.');
     if (!endpoint) throw new Error(saved && !tailscale ? `Could not reach your phone on Wi-Fi. ${off}` : tailscale ? 'Could not reach your phone through its Tailscale or Meshnet address or on Wi-Fi. Keep USB connected and check that Tailscale or Meshnet is on for both devices.' : 'Could not reach your phone on Wi-Fi. Keep USB connected and check the network or firewall.');
-    const identity = (await this.shell(endpoint, ['getprop', 'ro.serialno'])).stdout.trim();
-    if (identity !== serial) throw new Error('The Wi-Fi phone does not match the selected USB phone. Staying on USB.');
     const info = await this.info(endpoint);
     const check = await this.readiness(endpoint, info.api);
     if (!check.ready) throw new Error(check.detail);
-    this.knownWifi.set(endpoint, identity);
-    return {...device, serial: endpoint, hardwareId: identity, connection: 'wifi', state: 'ready', detail: 'Wi-Fi connected.'};
+    this.knownWifi.set(endpoint, serial);
+    return {...device, serial: endpoint, hardwareId: serial, connection: 'wifi', state: 'ready', detail: 'Wi-Fi connected.'};
   }
 
   async connectWifi({endpoint, code} = {}) {
@@ -328,7 +348,7 @@ export class AndroidAdapter {
     // The short-lived pairing secret goes through stdin, never command arguments or settings.
     const result = await this.command([pairing ? 'pair' : 'connect', address], {
       timeoutMs: 30_000, tolerateFailure: true, input: pairing ? `${code}\n` : undefined,
-    }).catch(() => { throw new Error('Wireless debugging did not respond. Check the address, port and Wi-Fi connection.'); });
+    }).catch(error => { throw error.code === 'ENOENT' ? error : new Error('Wireless debugging did not respond. Check the address, port and Wi-Fi connection.'); });
     if (result.code !== 0 || !(pairing ? /Successfully paired to/i : /(?:already )?connected to/i).test(result.output) || /failed|cannot|unable/i.test(result.output)) {
       throw new Error(pairing ? 'Pairing failed. Open Pair device with pairing code and try the new code and pairing port.' : 'Connection failed. Use the IP address and port on the main Wireless debugging screen.');
     }
@@ -398,7 +418,7 @@ export class AndroidAdapter {
     // Accept only recent points in this session, never an arbitrary old fix.
     const latest = this.active.get(device.serial);
     if (!latest || latest.sessionId !== target?.sessionId) return;
-    const recent = latest.recentTargets?.filter(p => Date.now() - p.sentAt <= 6000) || [];
+    const recent = latest.recentTargets?.filter(p => this.now() - p.sentAt <= 6000) || [];
     const near = actual && distanceBetween([actual.longitude, actual.latitude], [latest.longitude, latest.latitude]) <= TRACKER_STEP_METERS;
     if (near || recent.some(p => this.matchesLocation(actual, p))) {
       this.healthFailures.delete(device.serial);
@@ -415,8 +435,13 @@ export class AndroidAdapter {
   async verifyLocation(serial, {latitude, longitude}) {
     // Appium's explicit receiver returns seven decimal places. Its tracker can
     // take five seconds to update on devices without Google Play Services.
+    let failures = 0;
     for (let attempt = 0; attempt < 11; attempt++) {
-      if (this.matchesLocation(await this.readLocation(serial, {refresh: true}), {latitude, longitude})) return;
+      let actual = null;
+      // One missed answer is common on Wi-Fi. Two in a row mean the phone has gone.
+      try { actual = await this.readLocation(serial, {refresh: true}); failures = 0; }
+      catch (error) { if (++failures > 1) throw error; }
+      if (this.matchesLocation(actual, {latitude, longitude})) return;
       if (attempt < 10) await new Promise(resolve => setTimeout(resolve, 750));
     }
     throw new Error('The Android helper did not report the requested coordinates. The previous location may still be active; apply again to retry or use Restore to stop simulation.');
@@ -429,7 +454,7 @@ export class AndroidAdapter {
     const check = await this.readiness(serial, api);
     if (!check.ready) throw new Error(check.detail);
     // Journal cleanup responsibility before either phone-side service starts.
-    this.active.set(serial, {...device, latitude, longitude, sessionId});
+    this.active.set(serial, {...device, serial, latitude, longitude, sessionId});
     this.endedNotifications.delete(serial);
     this.healthFailures.delete(serial);
     // The Settings activity starts Appium's LocationTracker and then finishes.
@@ -447,10 +472,11 @@ export class AndroidAdapter {
   }
 
   async update(device, input) {
-    const point = coordinates(input), serial = this.serialOf(device);
+    const point = coordinates(input), selected = this.serialOf(device);
+    const serial = this.active.has(selected) ? selected : [...this.active].find(([, target]) => target.id === device.id)?.[0];
     const target = this.active.get(serial);
     if (!target || target.sessionId !== input.sessionId || this.endedNotifications.has(serial)) throw new Error('The Android route session is no longer active. Reconnect this phone.');
-    const sentAt = Date.now();
+    const sentAt = this.now();
     const recentTargets = [...(target.recentTargets || []), {latitude: target.latitude, longitude: target.longitude, sentAt}].filter(p => sentAt - p.sentAt <= 6000).slice(-8);
     this.active.set(serial, {...target, ...point, recentTargets});
     // Appium 8.0.9 onStartCommand reschedules an immediate fix on the existing
@@ -468,7 +494,7 @@ export class AndroidAdapter {
     await this.waitForService(serial, false);
     await this.shell(serial, ['am', 'stopservice', '-n', TRACKER_SERVICE], {tolerateFailure: true});
     await this.waitForService(serial, false, TRACKER_SERVICE);
-    this.active.delete(serial);
+    for (const [key, target] of this.active) if (key === serial || target.id === device.id) this.active.delete(key);
     this.endedNotifications.delete(serial);
     this.healthFailures.delete(serial);
     return {ok: true, message: 'Android location simulation stopped. Apps may need time to obtain a fresh real location.'};
@@ -487,6 +513,9 @@ export class AndroidAdapter {
 
   // Leaving Wi-Fi or quitting: ADB keeps running and would go on redialling this address.
   async closeTailscale() {
+    // An attempt still under way would connect it again right after this.
+    this.reconnectGeneration++;
+    await this.reconnecting;
     if (this.connection === 'wifi' && this.tailscale) await this.command(['disconnect', this.tailscaleEndpoint()], {timeoutMs: 5000, tolerateFailure: true}).catch(() => {});
   }
 

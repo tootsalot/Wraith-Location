@@ -28,7 +28,13 @@ LOCATION_ACK_TIMEOUT = 5.0
 WIFI_ACK_TIMEOUT = 30.0
 AWAKE_SECONDS = 180  # How long one request to stay awake lasts if this computer disappears.
 AWAKE_RENEW_SECONDS = 60
-IMAGE_INSTALL_TIMEOUT = 90.0  # The pinned library waits forever if the iPhone never answers. Below the app's 180 second limit.
+# The pinned library waits forever if the iPhone never answers, so every step of a request has a limit.
+# Together they must stay below the app's limits in backend/ios.mjs, which end the helper.
+IMAGE_INSTALL_TIMEOUT = 90.0
+IMAGE_TIMEOUT = 150.0  # Downloading and installing Apple's developer files, all of it.
+TRUST_TIMEOUT = 30.0  # Includes the 20 seconds someone has to tap Trust.
+PROBE_TIMEOUT = 10.0
+SERVICES_TIMEOUT = 15.0
 PROTOCOL_OUT = sys.stdout
 # Third-party prints must never corrupt the protocol stream.
 sys.stdout = sys.stderr
@@ -93,7 +99,8 @@ PAIRING_PORT = 49152  # First dynamic port; the usual one, but iOS may choose an
 LAST_PORT = 65535
 ROUTE_TIMEOUT = 6.0  # Must stay well inside the app's request timeouts, which end the helper.
 PAIR_TIMEOUT = 20.0
-TUNNEL_TIMEOUT = 20.0  # Below the app's 45 second limit, so the user gets the reason and not a bare timeout.
+TUNNEL_TIMEOUT = 20.0
+TAILSCALE_SEEN_SECONDS = 15.0  # An idle scan every two seconds must not repeat the whole pairing handshake.
 SEARCH_WORKERS = 200  # Below macOS's default limit of 256 open files.
 SEARCH_CONNECT_TIMEOUT = 1.0
 SEARCH_COOLDOWN = 300.0
@@ -209,7 +216,10 @@ def encrypted_tunnel_works():
 async def reach(host, port, timeout):
     async with asyncio.timeout(timeout):
         _reader, writer = await asyncio.open_connection(host, port)
-    writer.close()
+        writer.close()
+        # The search opens thousands of these; the socket is only free once this returns.
+        with suppress(OSError):
+            await writer.wait_closed()
 
 
 class TailscaleRoute:
@@ -360,6 +370,7 @@ class Bridge:
         self.target_sequence = 0
         self.transport_error = None
         self.route = TailscaleRoute()
+        self.tailscale_seen = {}
 
     async def describe(self, lockdown, connection):
         item = {"id": f"ios:{lockdown.udid}", "serial": lockdown.udid,
@@ -382,10 +393,17 @@ class Bridge:
         session = self.session
         if session and session["udid"] == target["udid"] and session.get("tailscale") and self.session_usable(session):
             return item
+        now = asyncio.get_running_loop().time()
+        if now - self.tailscale_seen.get(target["host"], -math.inf) < TAILSCALE_SEEN_SECONDS:
+            return item
         try:
-            await (await self.route.open(target)).close()
+            service = await self.route.open(target)
         except Exception as error:
             item.update(state="offline", detail=str(error) if isinstance(error, ConnectionError) else explain(error))
+            return item
+        self.tailscale_seen[target["host"]] = now
+        with suppress(Exception):
+            await asyncio.wait_for(service.close(), 5)
         return item
 
     async def discover(self):
@@ -413,10 +431,14 @@ class Bridge:
                 async with asyncio.timeout(8):
                     async with aclosing(get_mobdev2_lockdowns(only_paired=True, timeout=2)) as devices:
                         async for _address, lockdown in devices:
-                            async with lockdown:
-                                if lockdown.udid not in seen and lockdown.paired:
-                                    result.append(await self.describe(lockdown, "wifi"))
-                                    seen.add(lockdown.udid)
+                            try:
+                                async with lockdown:
+                                    if lockdown.udid not in seen and lockdown.paired:
+                                        result.append(await self.describe(lockdown, "wifi"))
+                                        seen.add(lockdown.udid)
+                            except Exception as error:
+                                # One iPhone that drops off must not hide the others.
+                                logging.warning("An iPhone on Wi-Fi did not answer: %s", explain(error))
             except TimeoutError:
                 pass
             return result
@@ -424,8 +446,9 @@ class Bridge:
             if device.connection_type != "USB":
                 continue
             try:
-                async with await usb_lockdown(device.serial) as lockdown:
-                    result.append(await self.describe(lockdown, "usb"))
+                async with asyncio.timeout(PROBE_TIMEOUT):
+                    async with await usb_lockdown(device.serial) as lockdown:
+                        result.append(await self.describe(lockdown, "usb"))
             except Exception as error:
                 result.append({"id": f"ios:{device.serial}", "serial": device.serial,
                                "platform": "ios", "name": "iPhone", "osVersion": "",
@@ -457,17 +480,26 @@ class Bridge:
         return {**tailscale, "enabled": True, "message": "Wi-Fi enabled. Keep both devices on the same network, then choose Wi-Fi in Wraith."}
 
     async def prepare(self, udid):
-        async with await connection_lockdown(udid, autopair=True) as lockdown:
-            if not lockdown.paired:
-                raise RuntimeError("Unlock the iPhone and trust this computer.")
-            if Version(lockdown.product_version) < Version("17.4"):
-                raise RuntimeError("This version requires iOS 17.4 or later.")
-            if not await lockdown.get_developer_mode_status():
-                raise RuntimeError("Enable Developer Mode in Settings → Privacy & Security, restart, and confirm it.")
-            await self.ensure_image(lockdown)
+        async with asyncio.timeout(TRUST_TIMEOUT) as limit:
+            async with await connection_lockdown(udid, autopair=True) as lockdown:
+                if not lockdown.paired:
+                    raise RuntimeError("Unlock the iPhone and trust this computer.")
+                if Version(lockdown.product_version) < Version("17.4"):
+                    raise RuntimeError("This version requires iOS 17.4 or later.")
+                if not await lockdown.get_developer_mode_status():
+                    raise RuntimeError("Enable Developer Mode in Settings → Privacy & Security, restart, and confirm it.")
+                limit.reschedule(None)  # The developer files have their own, longer limit.
+                await self.ensure_image(lockdown)
         return {"ready": True, "message": "iPhone developer services are ready."}
 
     async def ensure_image(self, provider):
+        try:
+            async with asyncio.timeout(IMAGE_TIMEOUT):
+                await self.install_image(provider)
+        except TimeoutError:
+            raise RuntimeError("Apple's developer files did not finish downloading or installing. Check this computer's internet connection, keep the iPhone unlocked, then try again.") from None
+
+    async def install_image(self, provider):
         async with PersonalizedImageMounter(provider) as mounter:
             if await mounter.is_image_mounted("Personalized"):
                 return
@@ -523,6 +555,7 @@ class Bridge:
         try:
             return await self.route.open(target), None
         except ConnectionError as error:
+            self.tailscale_seen.pop(target["host"], None)
             return None, error
 
     async def connect(self, udid):
@@ -538,9 +571,10 @@ class Bridge:
                     return session
                 if self.session_usable(session):
                     try:
-                        async with await connection_lockdown(udid):
-                            if self.session_usable(session):
-                                return session
+                        async with asyncio.timeout(PROBE_TIMEOUT):
+                            async with await connection_lockdown(udid):
+                                if self.session_usable(session):
+                                    return session
                     except BaseException:
                         await self.fail_session(session, "iPhone connection ended. Location state is unknown.")
                         raise
@@ -562,7 +596,7 @@ class Bridge:
                 stack.push_async_callback(service.close)
             tunnel = userspace_tunnel.UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing_fallback=False)
             try:
-                async with asyncio.timeout(TUNNEL_TIMEOUT if service is not None else None):
+                async with asyncio.timeout(TUNNEL_TIMEOUT):
                     rsd = await stack.enter_async_context(tunnel)
             except TimeoutError:
                 if service is None:
@@ -573,8 +607,9 @@ class Bridge:
                 raise RuntimeError("Connected iPhone does not match the selected device.")
             if service is not None:
                 await self.ensure_image(rsd)
-            dvt = await stack.enter_async_context(DvtProvider(rsd))
-            location = await stack.enter_async_context(LocationSimulation(dvt))
+            async with asyncio.timeout(SERVICES_TIMEOUT):
+                dvt = await stack.enter_async_context(DvtProvider(rsd))
+                location = await stack.enter_async_context(LocationSimulation(dvt))
         except BaseException:
             try:
                 await asyncio.wait_for(stack.aclose(), 8)
@@ -724,6 +759,39 @@ class Bridge:
                 self.transport_error = error
                 raise
 
+    def owns(self, session, udid):
+        return bool(session) and session["udid"] == udid and session.get("connection", "usb") == CONNECTION.get()
+
+    async def clear_location(self, udid):
+        session, cleared = self.session, False
+        if self.owns(session, udid) and self.session_usable(session):
+            # The live stream takes the restore command at once. Looking the iPhone up
+            # again first could fail, and that would close the stream without restoring.
+            try:
+                await asyncio.wait_for(session["location"].clear(), self.acknowledgement_timeout)
+                cleared = True
+                session["active"] = False
+            except Exception as error:
+                logging.warning("The live connection did not take the restore command: %s", explain(error))
+            await self.close_session(clear=False)
+            if cleared:
+                return
+        session = await self.connect(udid)
+        try:
+            await asyncio.wait_for(session["location"].clear(), self.acknowledgement_timeout)
+            session["active"] = False
+        except BaseException:
+            emit(self.session_event(session, "Restore command failed. Location state is unknown; reconnect to restore it."))
+            raise
+        finally:
+            await self.close_session(clear=False)
+
+    def stop_refresh(self):
+        # A refresh can wait WIFI_ACK_TIMEOUT for a dozing iPhone. Only requests that send
+        # the phone nothing may cut it short: a restore needs to know that it is listening.
+        if self.session and self.session.get("refresher"):
+            self.session["refresher"].cancel()
+
     async def dispatch(self, method, params):
         connection = params.get("connection", "usb")
         if connection not in ("usb", "wifi"):
@@ -746,9 +814,13 @@ class Bridge:
         # must not pause the persistent DVT refresh loop behind slow trust probes.
         if method == "discover":
             return await self.discover()
+        # Enabling Wi-Fi does the same, and its second pairing can take 20 seconds.
+        if method == "enable-wifi":
+            return await self.enable_wifi(params.get("udid"))
+        restoring = params.get("restore", True) is not False
+        if (method == "shutdown" and not restoring) or (method == "reset" and self.session and self.session["udid"] == params.get("udid")):
+            self.stop_refresh()
         async with self.lock:
-            if method == "enable-wifi":
-                return await self.enable_wifi(params.get("udid"))
             if method == "prepare":
                 service, route_error = await self.tailscale_service(params.get("udid"))
                 if service is not None:
@@ -771,23 +843,14 @@ class Bridge:
                 # lockdown probe: over Wi-Fi it is a two-second Bonjour search.
                 target = self.new_target(params)
                 session = self.session
-                if (not session or session["udid"] != params.get("udid") or not session.get("active") or
-                        session.get("connection", "usb") != CONNECTION.get()):
+                if not self.owns(session, params.get("udid")) or not session.get("active"):
                     raise ConnectionError("The iPhone location session is no longer active. Reconnect this phone.")
                 if not self.session_usable(session):
                     await self.fail_session(session, "iPhone developer connection ended. Location state is unknown.")
                     raise ConnectionError("iPhone developer connection ended. Location state is unknown.")
                 return await self.retarget(session, target)
             if method == "clear":
-                session = await self.connect(params.get("udid"))
-                try:
-                    await asyncio.wait_for(session["location"].clear(), self.acknowledgement_timeout)
-                    session["active"] = False
-                except BaseException:
-                    emit(self.session_event(session, "Restore command failed. Location state is unknown; reconnect to restore it."))
-                    raise
-                finally:
-                    await self.close_session(clear=False)
+                await self.clear_location(params.get("udid"))
                 return {"cleared": True, "message": "Restore command sent to the iPhone."}
             if method == "reset":
                 if self.session and self.session["udid"] != params.get("udid"):
@@ -800,13 +863,24 @@ class Bridge:
                 # A normal quit may explicitly preserve an unresolved session journal
                 # without sending another restore command. Closing the transport does
                 # not guarantee the OS will retain (or clear) the simulated location.
-                await self.close_session(clear=params.get("restore", True) is not False)
+                await self.close_session(clear=restoring)
                 return {"stopped": True}
             raise ValueError("Unknown iPhone operation.")
 
 
+async def answer(bridge, request):
+    try:
+        result = await bridge.dispatch(request.get("method"), request.get("params", {}))
+        emit({"id": request.get("id"), "ok": True, "result": result})
+    except Exception as error:
+        emit({"id": request.get("id"), "ok": False, "error": explain(error)})
+
+
 async def main():
     bridge = Bridge()
+    # Requests run as tasks, so quitting is heard while another request waits for the iPhone.
+    # They take the bridge's lock in the order they arrived.
+    running = set()
     try:
         while True:
             line = await asyncio.to_thread(sys.stdin.readline)
@@ -820,14 +894,23 @@ async def main():
                 if not isinstance(request, dict) or not isinstance(request.get("params", {}), dict):
                     request = {}
                     raise ValueError("Invalid request.")
-                method = request.get("method")
-                result = await bridge.dispatch(method, request.get("params", {}))
-                emit({"id": request.get("id"), "ok": True, "result": result})
-                if method == "shutdown":
-                    break
             except Exception as error:
                 emit({"id": request.get("id"), "ok": False, "error": explain(error)})
+                continue
+            if request.get("method") == "shutdown":
+                if request.get("params", {}).get("restore", True) is False:
+                    for task in running:
+                        task.cancel()
+                await answer(bridge, request)
+                break
+            task = asyncio.create_task(answer(bridge, request))
+            running.add(task)
+            task.add_done_callback(running.discard)
+        if running:
+            await asyncio.wait(running, timeout=WIFI_ACK_TIMEOUT + PROBE_TIMEOUT)
     finally:
+        for task in running:
+            task.cancel()
         with suppress(Exception):
             await asyncio.wait_for(bridge.close_session(clear=True), 8)
 

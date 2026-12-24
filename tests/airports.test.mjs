@@ -174,3 +174,16 @@ test('a stop away from any airport still flies, and airports too close together 
   assert.deepEqual(route.coordinates[0], [pin.longitude, pin.latitude]);
   await assert.rejects(router.plan([await stop('JFK'), await stop('LGA')], { mode: 'fly' }), /at least 20 km apart/);
 });
+
+test('an airport beside the 180th meridian works on both sides of it', () => {
+  const fiji = new AirportMap({ ...entry, lon: 179.995 }, field());
+  const east = fiji.ground('departure', { heading: 90, near: { latitude: 0.0028, longitude: -179.999 } });
+  assert.ok(east.coordinates.every(([lon]) => Math.abs(lon) <= 180));
+  assert.ok(metres(east.coordinates) < 6000); assert.equal(east.runway, '09');
+});
+
+test('a gate on the runway itself is not mistaken for a taxi route', () => {
+  const plan = map(data => { data.gates = [['X', -1350, 0, 0]]; }).ground('departure', { heading: 90, gate: 'X' });
+  assert.ok(plan === null || plan.runwayIndex > 0);
+  assert.equal(map(data => { data.nodes = [0, 0, 0, 0, 0, 0, -1350, 200, 0, 200, 1350, 200]; }).ground('departure', { heading: 90 }), null, 'A runway without length.');
+});

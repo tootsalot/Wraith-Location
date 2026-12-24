@@ -32,7 +32,8 @@ export function run(file, args = [], options = {}) {
       if (failure || settled) return;
       failure = error;
       child.kill('SIGTERM');
-      killTimer = setTimeout(() => { child.kill('SIGKILL'); finish(failure); }, 500);
+      // A program it started may still hold these pipes open, which would keep Wraith from closing.
+      killTimer = setTimeout(() => { child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); finish(failure); }, 500);
       killTimer.unref?.();
     };
     const abort = () => stop(Object.assign(new Error('Process cancelled.'), {code: 'ABORT_ERR'}));

@@ -119,10 +119,13 @@ export class Providers extends EventEmitter {
     if (!KEY_PATTERN.test(key)) throw new Error('That doesn’t look like a Geoapify API key. Copy the key from your project at myprojects.geoapify.com.');
     // Test the key before keeping it, so Settings can say plainly whether it works.
     await this.request('/v1/geocode/reverse', { ...KEY_TEST_POINT, limit: 1, format: 'json' }, { credits: 1, key, test: true });
+    const { key: oldKey, development, encrypted, usage: { pausedDay } } = this;
     this.key = key; this.development = false;
     // A new key gets a fresh chance today; credits keep counting for the day.
     this.usage.pausedDay = null;
-    await this.persistKey(); this.changed();
+    try { await this.persistKey(); }
+    catch (error) { Object.assign(this, { key: oldKey, development, encrypted }); this.usage.pausedDay = pausedDay; throw error; }
+    this.changed();
     return this.status();
   }
   async removeGeoapifyKey() {

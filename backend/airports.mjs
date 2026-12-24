@@ -17,6 +17,8 @@ const ON_GATE_METERS = 75, NEARBY_GATES_METERS = 800;
 
 const angleBetween = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
 const length = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+// An airport near the 180th meridian has places on both sides of it.
+const wrapLongitude = degrees => degrees > 180 ? degrees - 360 : degrees < -180 ? degrees + 360 : degrees;
 
 export class Airports {
   constructor(path) { this.path = path; this.index = null; this.start = 0; }
@@ -46,6 +48,7 @@ export class Airports {
     return best;
   }
   async read(code) {
+    if (!code) return null; // Many airports have no IATA code.
     const entry = (await this.load()).find(airport => airport.icao === code || airport.iata === code);
     if (!entry) return null;
     const packed = Buffer.alloc(entry.size), file = await open(this.path, 'r');
@@ -75,10 +78,10 @@ export class AirportMap {
     const reachable = this.walk(this.runways.map(runway => runway.line[0])).cost;
     this.segments = segments.filter(([a]) => reachable[a] < Infinity);
   }
-  localPlace({ latitude, longitude }) { return this.local((longitude - this.lon) / UNIT, (latitude - this.lat) / UNIT); }
+  localPlace({ latitude, longitude }) { return this.local(wrapLongitude(longitude - this.lon) / UNIT, (latitude - this.lat) / UNIT); }
   local(x, y) { return [x * this.scale[0], y * this.scale[1]]; }
   coordinate([east, north]) {
-    return [this.lon + east / this.scale[0] * UNIT, this.lat + north / this.scale[1] * UNIT].map(value => Math.round(value * 1e6) / 1e6);
+    return [wrapLongitude(this.lon + east / this.scale[0] * UNIT), this.lat + north / this.scale[1] * UNIT].map(value => Math.round(value * 1e6) / 1e6);
   }
   join(a, b, penalty) {
     const cost = length(this.nodes[a], this.nodes[b]) * penalty;
@@ -179,7 +182,8 @@ export class AirportMap {
     const lead = park && this.leadIn(park);
     if (!lead) return null;
     const { cost, from } = this.walk(lead.ends, lead.ends.map(node => length(this.nodes[node], lead.point)));
-    const runway = this.runwayFor(heading, park, this.runways.filter(item => item.line.some(node => cost[node] < Infinity)), choice.on);
+    const runway = this.runwayFor(heading, park, this.runways.filter(item => item.meters > 0 && item.line.some(node => cost[node] < Infinity)), choice.on);
+    if (!runway) return null;
     const reached = runway.line.map((node, i) => ({ i, node, along: runway.along[i] })).filter(item => cost[item.node] < Infinity);
     // Only nodes a taxiway also uses are real ways on or off the runway.
     const joints = reached.filter(item => this.edges[item.node].some(([next]) => !runway.line.includes(next)));
@@ -194,10 +198,12 @@ export class AirportMap {
     const toRunway = [park, lead.point, ...taxi];
     const strip = (departing ? runway.line.slice(joint.i + 1) : runway.line.slice(0, joint.i)).map(node => this.nodes[node]);
     const points = tidy(departing ? [...toRunway, ...strip] : [...strip, ...toRunway.reverse()]);
-    const at = this.nodes[joint.node];
+    const at = this.nodes[joint.node], runwayIndex = points.findIndex(point => length(point, at) < 0.5);
+    // A flight needs both ground to taxi on and a runway to roll on.
+    if (runwayIndex < 1 || runwayIndex > points.length - 2) return null;
     return {
       airport: this.iata ?? this.icao, gate: gate?.ref ?? null, terminal: gate ? gate.terminal : terminal?.name ?? null, runway: runway.name,
-      heading: runway.direction, coordinates: points.map(point => this.coordinate(point)), runwayIndex: points.findIndex(point => length(point, at) < 0.5),
+      heading: runway.direction, coordinates: points.map(point => this.coordinate(point)), runwayIndex,
     };
   }
 }

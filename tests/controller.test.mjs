@@ -243,7 +243,7 @@ test('USB replug automatically resumes the exact same live phone and selected po
   assert.equal(c.state.session.status, 'active'); assert.equal(c.state.busy, false);
   assert.equal(sets.length, 2); assert.equal(sets[1].device.id, phone.id);
   assert.equal(sets[1].target.latitude, 25.6); assert.equal(sets[1].target.longitude, 85.9);
-  assert.equal(sets[1].target.reconnecting, true); assert.notEqual(c.state.session.id, oldId);
+  assert.notEqual(c.state.session.id, oldId);
   assert.deepEqual(calls.filter(x => x === 'reset'), ['reset']);
 });
 test('relaunch never automatically reapplies even a persisted autoReconnect flag', async () => {

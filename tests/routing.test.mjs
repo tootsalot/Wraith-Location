@@ -459,3 +459,8 @@ test('another phone appearing on Wi-Fi does not end a session that is still reco
   await assert.rejects(f.c.stopLocation()); await f.c.scanDevices();
   assert.equal(f.c.state.session, null, 'Restore gives up on the missing phone.');
 });
+
+test('a saved path with missing coordinates is refused instead of passing through zero', () => {
+  const waypoints = [{ latitude: 0, longitude: 0 }, { latitude: 0, longitude: 1 }];
+  for (const bad of [null, '', false, '0.5']) assert.throws(() => normalizeRoute({ waypoints, coordinates: [[0, 0], [bad, 0], [1, 0]] }), /latitude/);
+});

@@ -87,7 +87,6 @@ jobs:
           compression-level: 0
           path: |
             release/*.dmg
-            release/*.zip
             release/*.exe
             release/*.AppImage
             release/*.deb

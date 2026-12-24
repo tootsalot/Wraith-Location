@@ -65,8 +65,6 @@ jobs:
       - name: Write SHA256SUMS.txt
         working-directory: assets
         run: |
-          # The Mac zips only matter for automatic updates, which Wraith doesn't have yet.
-          rm -f -- *.zip
           ls -l
           sha256sum -- * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .
@@ -120,7 +118,6 @@ jobs:
             echo "::error::Release $GITHUB_REF_NAME is already published; not changing it. The Apple chip installer is in this run's artifacts."
             exit 1
           fi
-          rm -f -- assets/*.zip
           gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS.txt --output old-sums.txt
           (cd assets && sha256sum -- *.dmg) > new-sums.txt
           # Drop any earlier line for the same file, so a re-run doesn't list it twice.

@@ -1,5 +1,5 @@
 // Pure geometry helpers. No Node APIs: the renderer imports this module too.
-import { place } from './validation.mjs';
+import { coordinates as checkPoint } from './validation.mjs';
 
 export const EARTH_RADIUS_METERS = 6371008.8;
 export const MPS_PER_MPH = 1609.344 / 3600;
@@ -25,7 +25,7 @@ export function measurePath(coordinates) {
   const cumulative = [0];
   coordinates.forEach((p, i) => {
     if (!Array.isArray(p) || p.length !== 2) throw new Error('Invalid route coordinates.');
-    place({ longitude: p[0], latitude: p[1] });
+    checkPoint({ longitude: p[0], latitude: p[1] });
     if (i) cumulative.push(cumulative[i - 1] + distanceBetween(coordinates[i - 1], p));
   });
   if (cumulative.at(-1) < 1) throw new Error('Choose two different locations at least a metre apart.');
@@ -42,27 +42,30 @@ export function segmentAt(path, distance) {
   return lo;
 }
 
+// The point a share of the way from a to b. Spherical interpolation stays on the segment,
+// including across the dateline.
+export function pointBetween(a, b, fraction) {
+  const angle = distanceBetween(a, b) / EARTH_RADIUS_METERS;
+  if (angle < 1e-10) return { latitude: a[1], longitude: a[0] };
+  // Every way to the exact opposite side of the globe is as short. This one follows the meridian.
+  if (Math.PI - angle < 1e-6) {
+    const middle = [a[0], a[1] > 0 ? a[1] - 90 : a[1] + 90];
+    return fraction < 0.5 ? pointBetween(a, middle, fraction * 2) : pointBetween(middle, b, fraction * 2 - 1);
+  }
+  const x = Math.sin((1 - fraction) * angle) / Math.sin(angle), y = Math.sin(fraction * angle) / Math.sin(angle);
+  const aLat = radians(a[1]), aLon = radians(a[0]), bLat = radians(b[1]), bLon = radians(b[0]);
+  const vx = x * Math.cos(aLat) * Math.cos(aLon) + y * Math.cos(bLat) * Math.cos(bLon);
+  const vy = x * Math.cos(aLat) * Math.sin(aLon) + y * Math.cos(bLat) * Math.sin(bLon);
+  const vz = x * Math.sin(aLat) + y * Math.sin(bLat);
+  return { latitude: Math.atan2(vz, Math.hypot(vx, vy)) * 180 / Math.PI, longitude: Math.atan2(vy, vx) * 180 / Math.PI };
+}
+
 export function pointAlong(path, distance) {
   const target = Math.min(path.distanceMeters, Math.max(0, distance));
   const lo = segmentAt(path, target);
-  const a = path.coordinates[lo - 1], b = path.coordinates[lo];
+  if (target === path.distanceMeters) { const [longitude, latitude] = path.coordinates.at(-1); return { latitude, longitude }; }
   const length = path.cumulative[lo] - path.cumulative[lo - 1];
-  const fraction = length ? (target - path.cumulative[lo - 1]) / length : 0;
-  // Spherical interpolation stays on the segment, including across the dateline.
-  const angle = distanceBetween(a, b) / EARTH_RADIUS_METERS;
-  let latitude, longitude;
-  if (angle < 1e-10) [longitude, latitude] = a;
-  else {
-    const x = Math.sin((1 - fraction) * angle) / Math.sin(angle), y = Math.sin(fraction * angle) / Math.sin(angle);
-    const aLat = radians(a[1]), aLon = radians(a[0]), bLat = radians(b[1]), bLon = radians(b[0]);
-    const vx = x * Math.cos(aLat) * Math.cos(aLon) + y * Math.cos(bLat) * Math.cos(bLon);
-    const vy = x * Math.cos(aLat) * Math.sin(aLon) + y * Math.cos(bLat) * Math.sin(bLon);
-    const vz = x * Math.sin(aLat) + y * Math.sin(bLat);
-    latitude = Math.atan2(vz, Math.hypot(vx, vy)) * 180 / Math.PI;
-    longitude = Math.atan2(vy, vx) * 180 / Math.PI;
-  }
-  if (target === path.distanceMeters) [longitude, latitude] = path.coordinates.at(-1);
-  return { latitude, longitude };
+  return pointBetween(path.coordinates[lo - 1], path.coordinates[lo], length ? (target - path.cumulative[lo - 1]) / length : 0);
 }
 
 // Direction of travel along the path at the given distance, looking a few metres ahead.
@@ -98,12 +101,14 @@ export function simplifyIndices(coordinates, toleranceMeters = 1) {
     const scale = Math.cos(radians((a[1] + b[1]) / 2)) * 111320;
     const bx = longitudeDelta(a[0], b[0]) * scale, by = (b[1] - a[1]) * 111320;
     const lengthSquared = bx * bx + by * by;
-    let worst = -1, worstDistance = toleranceMeters;
+    // Long tracks run this millions of times, so it compares squares and wraps longitudes by hand.
+    let worst = -1, worstSquared = toleranceMeters ** 2;
     for (let i = first + 1; i < last; i++) {
-      const px = longitudeDelta(a[0], coordinates[i][0]) * scale, py = (coordinates[i][1] - a[1]) * 111320;
+      const point = coordinates[i], east = point[0] - a[0];
+      const px = (east > 180 ? east - 360 : east < -180 ? east + 360 : east) * scale, py = (point[1] - a[1]) * 111320;
       const t = lengthSquared ? Math.max(0, Math.min(1, (px * bx + py * by) / lengthSquared)) : 0;
-      const d = Math.hypot(px - t * bx, py - t * by);
-      if (d > worstDistance) { worst = i; worstDistance = d; }
+      const dx = px - t * bx, dy = py - t * by, squared = dx * dx + dy * dy;
+      if (squared > worstSquared) { worst = i; worstSquared = squared; }
     }
     if (worst > 0) {
       // On zigzags and GPS noise the farthest point keeps landing beside an end, which

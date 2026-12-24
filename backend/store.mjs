@@ -35,12 +35,13 @@ export class Store {
     try {
       const parsed = JSON.parse(await readFile(this.path, 'utf8'));
       if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.savedPlaces) || !Array.isArray(parsed.recentPlaces)) throw new Error('Unsupported settings format');
-      this.data = { ...defaults(), ...parsed, preferences: { ...defaults().preferences, ...parsed.preferences } };
+      const standard = defaults().preferences, saved = parsed.preferences ?? {};
+      this.data = { ...defaults(), ...parsed, preferences: { ...standard, ...saved, notifications: { ...standard.notifications, ...saved.notifications }, routeSpeeds: { ...standard.routeSpeeds, ...saved.routeSpeeds } } };
     } catch (error) {
       if (error.code !== 'ENOENT') {
         // Preserve the original instead of silently overwriting a possibly active session.
-        await copyFile(this.path, `${this.path}.backup-${Date.now()}`);
-        this.warning = 'Saved settings could not be read. A backup was kept, but the previous phone session could not be recovered. If a phone was being simulated, restart that phone before starting a new session.';
+        const kept = await copyFile(this.path, `${this.path}.backup-${Date.now()}`).then(() => true, () => false);
+        this.warning = `Saved settings could not be read${kept ? '. A backup was kept' : ' or backed up'}, but the previous phone session could not be recovered. If a phone was being simulated, restart that phone before starting a new session.`;
       }
     }
     return structuredClone(this.data);

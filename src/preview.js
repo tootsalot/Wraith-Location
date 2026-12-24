@@ -84,8 +84,11 @@ export function createPreviewBridge() {
       localStorage.setItem('wraith.preview.places', JSON.stringify(state.savedPlaces));
       return publish();
     },
-    updatePreferences: async (preferences) => {
-      state.preferences = { ...state.preferences, ...preferences };
+    updatePreferences: async ({ dismissWifiPrompt, ...preferences }) => {
+      const { notifications, routeSpeeds, dismissedWifiPrompts } = state.preferences;
+      state.preferences = { ...state.preferences, ...preferences,
+        notifications: { ...notifications, ...preferences.notifications }, routeSpeeds: { ...routeSpeeds, ...preferences.routeSpeeds },
+        dismissedWifiPrompts: dismissWifiPrompt ? [...new Set([...dismissedWifiPrompts, dismissWifiPrompt])] : dismissedWifiPrompts };
       localStorage.setItem('wraith.preview.preferences', JSON.stringify(state.preferences));
       return publish();
     },

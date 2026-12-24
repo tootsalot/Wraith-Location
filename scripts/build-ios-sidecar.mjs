@@ -53,6 +53,7 @@ if (!status.result.tailscale) console.warn('Warning: this build cannot use iPhon
 const lock = spawnSync(python, ['-m', 'pip', 'freeze'], { encoding: 'utf8' });
 writeFileSync(path.join(dist, 'build-dependencies.txt'), lock.stdout);
 const bridgeSha256 = createHash('sha256').update(readFileSync(path.join(root, 'sidecar', 'ios_bridge.py'))).digest('hex');
-writeFileSync(path.join(dist, 'build-info.json'), JSON.stringify({ target, pymobiledevice3: '11.12.4',
+const [, pymobiledevice3] = readFileSync(path.join(root, 'sidecar', 'requirements.txt'), 'utf8').match(/^pymobiledevice3==(\S+)/m);
+writeFileSync(path.join(dist, 'build-info.json'), JSON.stringify({ target, pymobiledevice3,
   builtAt: new Date().toISOString(), protocolVersion: 3, tailscale: status.result.tailscale === true, bridgeSha256 }, null, 2));
 console.log(`Built and verified iPhone sidecar: ${executable}`);

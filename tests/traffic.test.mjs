@@ -136,3 +136,9 @@ test('each drive in a trip learns its busy roads, asked again when a leg is reus
     assert.equal(asked.length, 2 * round);
   }
 });
+
+test('busy roads are matched far north too', () => {
+  // Both roads run north at 70 degrees, 36 m apart, where a degree of longitude is short.
+  const north = speeds => { const data = geoapify(speeds); data.features[0].geometry.coordinates = [line.map(([along]) => [0.00095, 70 + along])]; return data; };
+  assert.ok(heavySpans(line.map(([along]) => [0, 70 + along]), north([20, 20, 20]), north([20, 16, 8])));
+});

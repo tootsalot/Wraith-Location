@@ -132,3 +132,36 @@ test('controller saves, loads, imports and exports routes without touching the p
   await c.deleteSavedRoute(c.state.savedRoutes[0].id);
   assert.deepEqual(c.state.savedRoutes, []);
 });
+
+test('GPX comments, quoted ">" and look-alike attributes are read as XML means them', () => {
+  const parsed = parseGpx(`<gpx><!-- <trkpt lat="9" lon="9"/> --><trk><name><![CDATA[A <b> &amp; C]]></name><trkseg>
+    <trkpt data-lat="50" ns:lon="50" desc="a > b" lat="1" lon="2"><desc><![CDATA[<trkpt lat="8" lon="8"/>]]></desc></trkpt>
+    <trkpt lat="" lon="3"/><trkpt lat="1.5" lon='2.5"/><trkpt lat="1.001" lon="2.001"></trkpt></trkseg></trk></gpx>`);
+  assert.equal(parsed.name, 'A <b> &amp; C');
+  assert.deepEqual(parsed.route.coordinates, [[2, 1], [2.001, 1.001]]);
+});
+
+test('a broken GPX file with many unclosed points is read in one pass', () => {
+  const began = performance.now();
+  assert.throws(() => parseGpx(`<gpx>${'<trkpt lat="1" lon="1"><name>'.repeat(200000)}`), /at least two points/);
+  assert.throws(() => parseGpx(`<gpx>${'<trkpt lat="1'.repeat(200000)}`), /at least two points/);
+  assert.ok(performance.now() - began < 5000);
+});
+
+test('points without a time leave their stretch without a recorded speed', () => {
+  // A right-angled zigzag keeps every point. One point every ten seconds, except two without a time.
+  const points = Array.from({ length: 40 }, (_, i) => [i * 0.001, (i % 2) * 0.001, i === 20 || i === 21 ? null : i * 10]);
+  const { spans } = parseGpx(trackXml(points)).route.profile;
+  const known = Math.round(157.2 / 10 * 3.6);
+  assert.deepEqual(spans.map(([from, to]) => [from, to]), [[0, 19], [22, 39]]);
+  for (const [, , kph] of spans) assert.ok(Math.abs(kph - known) <= 1, `${kph} km/h`);
+});
+
+test('routes saved at the same moment are all kept', async t => {
+  const file = path.join(await tempDir(t), 'routes.json'), library = new RouteLibrary(file);
+  const route = normalizeRoute({ mode: 'walk', coordinates: [[0, 0], [0.001, 0]], waypoints: [{ latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.001 }] });
+  const [first] = await Promise.all([library.save(route, 'First'), library.save(route, 'Second')]);
+  await Promise.all([library.rename(first.id, 'Renamed'), library.save(route, 'Third')]);
+  assert.deepEqual((await new RouteLibrary(file).load()).map(item => item.name).sort(), ['Renamed', 'Second', 'Third']);
+  await assert.rejects(library.rename('gone', 'x'), /no longer exists/);
+});

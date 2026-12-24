@@ -270,6 +270,76 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             await listing
             await bridge.close_session(False)
 
+    async def test_restore_uses_the_live_stream_and_reconnects_only_if_that_fails(self):
+        for live_error in (None, ConnectionError("stream closed")):
+            bridge, session, _ = self.connected_bridge(refresh_interval=60)
+            fresh = {**session, "stack": AsyncExitStack(), "location": SimpleNamespace(clear=AsyncMock())}
+            with patch.object(bridge_module, "emit"):
+                await bridge.dispatch("set", {"udid": "phone", "latitude": 1, "longitude": 2})
+                bridge.connect = AsyncMock(return_value=fresh)
+                session["location"].clear.side_effect = live_error
+                if live_error:
+                    with self.assertLogs(level="WARNING"):
+                        self.assertTrue((await bridge.dispatch("clear", {"udid": "phone"}))["cleared"])
+                else:
+                    self.assertTrue((await bridge.dispatch("clear", {"udid": "phone"}))["cleared"])
+            session["location"].clear.assert_awaited_once()
+            self.assertEqual(bridge.connect.await_count, 1 if live_error else 0)
+            self.assertEqual(fresh["location"].clear.await_count, 1 if live_error else 0)
+
+    async def test_reset_and_quitting_do_not_wait_for_a_dozing_phone_but_restore_does(self):
+        for method, params in (("reset", {"udid": "phone"}), ("shutdown", {"restore": False}), ("clear", {"udid": "phone"})):
+            bridge, session, _ = self.connected_bridge(refresh_interval=0.01, acknowledgement_timeout=30)
+            dozing, awake = asyncio.Event(), asyncio.Event()
+            async def set_location(_lat, _lon):
+                if session["active"]:
+                    dozing.set()
+                    await awake.wait()
+            session["location"].set = set_location
+            with patch.object(bridge_module, "emit"):
+                await bridge.dispatch("set", {"udid": "phone", "latitude": 1, "longitude": 2})
+                await dozing.wait()
+                request = asyncio.create_task(bridge.dispatch(method, params))
+                if method == "clear":
+                    await asyncio.sleep(0.03)
+                    self.assertFalse(request.done())
+                    session["location"].clear.assert_not_awaited()
+                    awake.set()
+                await asyncio.wait_for(request, 1)
+            self.assertIsNone(bridge.session)
+
+    async def test_reset_for_another_phone_leaves_the_refresh_running(self):
+        bridge, session, _ = self.connected_bridge(refresh_interval=0.005)
+        with patch.object(bridge_module, "emit"):
+            await bridge.dispatch("set", {"udid": "phone", "latitude": 1, "longitude": 2})
+            with self.assertRaisesRegex(ValueError, "does not own"):
+                await bridge.dispatch("reset", {"udid": "another-phone"})
+            sent = session["location"].set.await_count
+            await self.wait_until(lambda: session["location"].set.await_count > sent)
+
+    async def test_quitting_is_heard_while_another_request_waits(self):
+        lines = iter(['{"id":1,"method":"prepare","params":{}}\n', "not json\n", '{"id":2,"method":"shutdown","params":{"restore":false}}\n'])
+        with patch.object(bridge_module.Bridge, "prepare", lambda *_args: asyncio.sleep(3600)), \
+                patch.object(bridge_module.sys, "stdin", SimpleNamespace(readline=lambda: next(lines))), \
+                patch.object(bridge_module, "emit") as emit:
+            await asyncio.wait_for(bridge_module.main(), 2)
+        answers = [call.args[0] for call in emit.call_args_list]
+        self.assertEqual([(item["id"], item["ok"]) for item in answers], [(None, False), (2, True)])
+
+    async def test_one_iphone_that_drops_off_does_not_hide_the_others(self):
+        def lockdown(udid):
+            phone = AsyncMock(udid=udid, paired=True)
+            phone.__aenter__.return_value = phone
+            phone.__aexit__.return_value = None
+            return phone
+        async def devices(**_kwargs):
+            yield "192.168.1.20", lockdown("first")
+            yield "192.168.1.21", lockdown("second")
+        bridge = bridge_module.Bridge()
+        bridge.describe = AsyncMock(side_effect=[ConnectionError("gone"), {"id": "second"}])
+        with patch.object(bridge_module, "get_mobdev2_lockdowns", devices), self.assertLogs(level="WARNING"):
+            self.assertEqual(await bridge.dispatch("discover", {"connection": "wifi"}), [{"id": "second"}])
+
     async def test_failed_tunnel_cleanup_requires_process_restart_before_reuse(self):
         bridge, session, _ = self.connected_bridge()
         session["stack"] = SimpleNamespace(aclose=AsyncMock(side_effect=TimeoutError("stuck tunnel")))
@@ -567,7 +637,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         async def dial(_host, port):
             if port not in (49160, 49170):
                 raise ConnectionRefusedError()
-            return None, SimpleNamespace(close=lambda: None)
+            return None, SimpleNamespace(close=lambda: None, wait_closed=AsyncMock())
         attempts = []
         class Service:
             def __init__(self, _udid, _host, port):
